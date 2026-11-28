@@ -1,10 +1,11 @@
 //! Starting games. Each launch runs on its own thread, so the window never
 //! waits on Windows (a UAC prompt or a slow network drive can take seconds),
-//! and reports back over a channel: started, failed, and later exited.
+//! and reports back over a channel: started, playing, failed, and exited
+//! (with how long it was played).
 //!
-//! Stage 1 knows a game has exited when the process it started ends. For
-//! games started through a store's client (or a launcher that starts the real
-//! game and quits), Stage 5's playtime tracker finds the real game process.
+//! If what was started is the game itself, its process is followed. If it's
+//! a store link or a launcher, the game's folder is watched for the real game
+//! (see `tracker.rs`), so play time counts for store games too.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -29,29 +30,73 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ERROR_ELEVATION_REQUIRED: i32 = 740;
 
 pub enum LaunchEvent {
-    /// The game started. `tracked`: MotionPlay can tell when it closes.
-    Started { game_id: i64, tracked: bool },
+    /// The launch went through (the store or launcher is opening it).
+    Started { game_id: i64 },
+    /// The game itself is running (since, in seconds since 1970).
+    Playing { game_id: i64, since: i64 },
     Failed { game_id: i64, why: String },
-    Exited { game_id: i64 },
+    /// It's over: when the game ran (None if it was never seen running).
+    Exited { game_id: i64, session: Option<(i64, i64)> },
 }
 
-/// Starts a game in the background; events arrive on `tx`.
-pub fn start(ctx: &egui::Context, tx: Sender<LaunchEvent>, game_id: i64, plan: LaunchPlan) {
+/// A starter that exits sooner than this was a launcher handing over to the game.
+const LAUNCHER_SECS: i64 = 20;
+
+/// Starts a game in the background; events arrive on `tx`. `game_dir` is the
+/// game's own folder, watched to find the real game process (None = unknown).
+pub fn start(ctx: &egui::Context, tx: Sender<LaunchEvent>, game_id: i64, plan: LaunchPlan, game_dir: Option<PathBuf>) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let send = |e: LaunchEvent| {
             let _ = tx.send(e);
             ctx.request_repaint();
         };
-        match run(&plan) {
-            Ok(Some(waiter)) => {
-                send(LaunchEvent::Started { game_id, tracked: true });
-                waiter.wait();
-                send(LaunchEvent::Exited { game_id });
+        let waiter = match run(&plan) {
+            Ok(w) => w,
+            Err(why) => return send(LaunchEvent::Failed { game_id, why }),
+        };
+        send(LaunchEvent::Started { game_id });
+        let t0 = crate::paths::now_secs();
+
+        // Is what was started the game itself?
+        let started_path = match &plan {
+            LaunchPlan::Exe { path, .. } | LaunchPlan::Script { path, .. } => Some(path.clone()),
+            LaunchPlan::Shell { .. } => None,
+        };
+        let own = match (&started_path, &game_dir) {
+            (Some(path), Some(dir)) => crate::tracker::is_inside(path, dir),
+            (Some(_), None) => true,
+            // A shortcut opened by Windows: the process it gave back is the game.
+            (None, None) => waiter.is_some(),
+            (None, Some(_)) => false,
+        };
+
+        let session = match (own, waiter) {
+            (true, Some(w)) => {
+                send(LaunchEvent::Playing { game_id, since: t0 });
+                w.wait();
+                let end = crate::paths::now_secs();
+                match &game_dir {
+                    // It left quickly: a launcher. Follow the game it started.
+                    Some(dir) if end - t0 < LAUNCHER_SECS => {
+                        crate::tracker::watch_folder(dir, std::time::Duration::from_secs(90), |_| {}).map(|(_, e)| (t0, e))
+                    }
+                    _ => Some((t0, end)),
+                }
             }
-            Ok(None) => send(LaunchEvent::Started { game_id, tracked: false }),
-            Err(why) => send(LaunchEvent::Failed { game_id, why }),
-        }
+            (_, w) => {
+                if let Some(w) = w {
+                    w.close();
+                }
+                match &game_dir {
+                    Some(dir) => crate::tracker::watch_folder(dir, crate::tracker::SEARCH_FOR, |since| {
+                        send(LaunchEvent::Playing { game_id, since })
+                    }),
+                    None => None,
+                }
+            }
+        };
+        send(LaunchEvent::Exited { game_id, session });
     });
 }
 
@@ -94,6 +139,15 @@ enum Waiter {
 }
 
 impl Waiter {
+    /// Stops following it without waiting.
+    fn close(self) {
+        if let Waiter::Handle(h) = self {
+            unsafe {
+                let _ = CloseHandle(HANDLE(h as *mut _));
+            }
+        }
+    }
+
     fn wait(self) {
         match self {
             Waiter::Child(mut c) => {
@@ -225,13 +279,17 @@ mod tests {
         // whoami: a tiny console tool that exits straight away (no window from a test run).
         let plan = LaunchPlan::Exe { path: Path::new(&windir).join("System32\\whoami.exe"), args: "/?".into(), cwd: None };
         let (tx, rx) = std::sync::mpsc::channel();
-        start(&ctx, tx, 7, plan);
+        start(&ctx, tx, 7, plan, None);
         let wait = std::time::Duration::from_secs(10);
-        assert!(matches!(rx.recv_timeout(wait), Ok(LaunchEvent::Started { game_id: 7, tracked: true })));
-        assert!(matches!(rx.recv_timeout(wait), Ok(LaunchEvent::Exited { game_id: 7 })));
+        assert!(matches!(rx.recv_timeout(wait), Ok(LaunchEvent::Started { game_id: 7 })));
+        assert!(matches!(rx.recv_timeout(wait), Ok(LaunchEvent::Playing { game_id: 7, .. })));
+        match rx.recv_timeout(wait) {
+            Ok(LaunchEvent::Exited { game_id: 7, session: Some((a, b)) }) => assert!(b >= a),
+            _ => panic!("expected Exited with a session"),
+        }
 
         let (tx, rx) = std::sync::mpsc::channel();
-        start(&ctx, tx, 8, LaunchPlan::Exe { path: PathBuf::from("C:\\definitely\\not\\here.exe"), args: String::new(), cwd: None });
+        start(&ctx, tx, 8, LaunchPlan::Exe { path: PathBuf::from("C:\\definitely\\not\\here.exe"), args: String::new(), cwd: None }, None);
         assert!(matches!(rx.recv_timeout(wait), Ok(LaunchEvent::Failed { game_id: 8, .. })));
     }
 

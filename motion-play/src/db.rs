@@ -81,7 +81,48 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (game_id, field)
     );
     ",
+    // 4: play sessions, and your collections.
+    "
+    CREATE TABLE sessions (
+        id         INTEGER PRIMARY KEY,
+        game_id    INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+        started_at INTEGER NOT NULL,
+        ended_at   INTEGER NOT NULL,
+        duration_s INTEGER NOT NULL
+    );
+    CREATE INDEX sessions_game ON sessions(game_id);
+    CREATE INDEX sessions_started ON sessions(started_at);
+    CREATE TABLE collections (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT    NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE collection_games (
+        collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+        game_id       INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+        added_at      INTEGER NOT NULL,
+        PRIMARY KEY (collection_id, game_id)
+    );
+    ",
 ];
+
+/// One of your collections.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collection {
+    pub id: i64,
+    pub name: String,
+    /// Games in it (not counting missing ones).
+    pub count: usize,
+}
+
+/// One play session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Session {
+    pub game_id: i64,
+    pub started_at: i64,
+    pub duration_s: i64,
+}
 
 /// Details found online for a game.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -162,7 +203,11 @@ impl Db {
                    (SELECT file FROM artwork WHERE game_id = g.id AND kind = 'icon'),
                    m.description, m.developer, m.publisher, m.release_date, m.fetched_at, m.art_checked_at,
                    (SELECT group_concat(n.name, '\u{1f}') FROM game_genres gg JOIN genres n ON n.id = gg.genre_id
-                    WHERE gg.game_id = g.id)
+                    WHERE gg.game_id = g.id),
+                   g.install_size, g.imported_playtime_s,
+                   (SELECT COALESCE(SUM(duration_s), 0) FROM sessions WHERE game_id = g.id),
+                   (SELECT COUNT(*) FROM sessions WHERE game_id = g.id),
+                   (SELECT group_concat(collection_id) FROM collection_games WHERE game_id = g.id)
             FROM games g
             LEFT JOIN metadata m ON m.game_id = g.id
             WHERE g.missing = 0";
@@ -197,6 +242,14 @@ impl Db {
                 overrides: Default::default(),
                 meta_fetched_at: r.get(20)?,
                 art_checked_at: r.get(21)?,
+                install_size: r.get::<_, Option<i64>>(23)?.map(|s| s.max(0) as u64),
+                imported_playtime_s: r.get::<_, Option<i64>>(24)?.unwrap_or(0),
+                playtime_s: r.get(25)?,
+                play_count: r.get(26)?,
+                collections: r
+                    .get::<_, Option<String>>(27)?
+                    .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
+                    .unwrap_or_default(),
             })
         });
         let mut games: Vec<Game> = match rows {
@@ -417,6 +470,91 @@ impl Db {
             .execute("DELETE FROM games WHERE id = ?1", params![id])
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    // ------------------------------------------------------------ play sessions
+
+    /// Records a play session (sessions shorter than 10 seconds aren't play).
+    pub fn add_session(&self, game_id: i64, started_at: i64, ended_at: i64) -> bool {
+        let secs = ended_at - started_at;
+        if secs < 10 {
+            return false;
+        }
+        self.conn
+            .execute(
+                "INSERT INTO sessions (game_id, started_at, ended_at, duration_s) VALUES (?1, ?2, ?3, ?4)",
+                params![game_id, started_at, ended_at, secs],
+            )
+            .is_ok()
+    }
+
+    /// A game's latest sessions, newest first.
+    pub fn sessions_for(&self, game_id: i64, limit: usize) -> Vec<Session> {
+        self.sessions_where("WHERE game_id = ?1 ORDER BY started_at DESC LIMIT ?2", params![game_id, limit as i64])
+    }
+
+    /// Every session since a time (for the stats page).
+    pub fn sessions_since(&self, since: i64) -> Vec<Session> {
+        self.sessions_where("WHERE started_at >= ?1 ORDER BY started_at", params![since])
+    }
+
+    fn sessions_where(&self, clause: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<Session> {
+        let sql = format!("SELECT game_id, started_at, duration_s FROM sessions {clause}");
+        let Ok(mut stmt) = self.conn.prepare(&sql) else { return Vec::new() };
+        stmt.query_map(p, |r| Ok(Session { game_id: r.get(0)?, started_at: r.get(1)?, duration_s: r.get(2)? }))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    // ------------------------------------------------------------ favourites + collections
+
+    pub fn set_favourite(&self, id: i64, on: bool) {
+        let _ = self.conn.execute("UPDATE games SET favourite = ?2 WHERE id = ?1", params![id, on as i64]);
+    }
+
+    pub fn collections(&self) -> Vec<Collection> {
+        let sql = "
+            SELECT c.id, c.name,
+                   (SELECT COUNT(*) FROM collection_games cg JOIN games g ON g.id = cg.game_id
+                    WHERE cg.collection_id = c.id AND g.missing = 0 AND g.hidden = 0)
+            FROM collections c ORDER BY c.sort_order, c.name COLLATE NOCASE";
+        let Ok(mut stmt) = self.conn.prepare(sql) else { return Vec::new() };
+        stmt.query_map([], |r| Ok(Collection { id: r.get(0)?, name: r.get(1)?, count: r.get::<_, i64>(2)? as usize }))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn create_collection(&self, name: &str) -> Result<i64, String> {
+        self.conn
+            .execute(
+                "INSERT INTO collections (name, sort_order, created_at) VALUES (?1, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM collections), ?2)",
+                params![name.trim(), paths::now_secs()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn rename_collection(&self, id: i64, name: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE collections SET name = ?2 WHERE id = ?1", params![id, name.trim()])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deletes a collection (its games stay in the library).
+    pub fn delete_collection(&self, id: i64) -> Result<(), String> {
+        self.conn.execute("DELETE FROM collections WHERE id = ?1", params![id]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    pub fn set_in_collection(&self, collection: i64, game: i64, on: bool) {
+        let _ = if on {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO collection_games (collection_id, game_id, added_at) VALUES (?1, ?2, ?3)",
+                params![collection, game, paths::now_secs()],
+            )
+        } else {
+            self.conn.execute("DELETE FROM collection_games WHERE collection_id = ?1 AND game_id = ?2", params![collection, game])
+        };
     }
 
     pub fn set_hidden(&self, id: i64, hidden: bool) {
@@ -677,6 +815,37 @@ mod tests {
         assert!(db.game(g.id).unwrap().art_checked_at.is_some());
         db.reset_fetch_times();
         assert_eq!(db.game(g.id).unwrap().art_checked_at, None);
+    }
+
+    #[test]
+    fn sessions_collections_favourites() {
+        let db = Db::in_memory();
+        let a = db.upsert_game(&new_game("a", "A")).unwrap();
+        let b = db.upsert_game(&new_game("b", "B")).unwrap();
+        assert!(!db.add_session(a.id, 100, 105), "under 10 s isn't play");
+        assert!(db.add_session(a.id, 1000, 4600));
+        assert!(db.add_session(a.id, 5000, 5600));
+        let g = db.game(a.id).unwrap();
+        assert_eq!((g.playtime_s, g.play_count), (4200, 2));
+        assert_eq!(db.sessions_for(a.id, 1)[0].started_at, 5000);
+        assert_eq!(db.sessions_since(4000).len(), 1);
+
+        db.set_favourite(b.id, true);
+        assert!(db.game(b.id).unwrap().favourite);
+
+        let c = db.create_collection("  Co-op  ").unwrap();
+        db.set_in_collection(c, a.id, true);
+        db.set_in_collection(c, b.id, true);
+        db.set_in_collection(c, b.id, true); // twice is fine
+        assert_eq!(db.collections(), vec![Collection { id: c, name: "Co-op".into(), count: 2 }]);
+        assert_eq!(db.game(a.id).unwrap().collections, vec![c]);
+        db.set_in_collection(c, b.id, false);
+        db.rename_collection(c, "Couch co-op").unwrap();
+        assert_eq!(db.collections()[0].name, "Couch co-op");
+        assert_eq!(db.collections()[0].count, 1);
+        db.delete_collection(c).unwrap();
+        assert!(db.collections().is_empty());
+        assert!(db.game(a.id).unwrap().collections.is_empty(), "games stay, membership goes");
     }
 
     #[test]

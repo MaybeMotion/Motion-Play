@@ -61,6 +61,7 @@ pub enum Sort {
     #[default]
     Name,
     RecentlyPlayed,
+    MostPlayed,
     RecentlyAdded,
 }
 
@@ -102,6 +103,10 @@ pub struct Settings {
     pub store_filter: Option<String>,
     /// Library filter: hide games that aren't installed.
     pub installed_only: bool,
+    /// Library filter: only games of this genre.
+    pub genre_filter: Option<String>,
+    /// Show the library as a list instead of a grid of covers.
+    pub list_view: bool,
 }
 
 impl Default for Settings {
@@ -124,6 +129,8 @@ impl Default for Settings {
             igdb_client_secret: String::new(),
             store_filter: None,
             installed_only: false,
+            genre_filter: None,
+            list_view: false,
         }
     }
 }

@@ -6,7 +6,7 @@
 //! and reports back over channels, so the window never freezes. Nothing
 //! repaints while idle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -34,7 +34,18 @@ const STARTING_SECS: f64 = 6.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Route {
     Library,
+    /// One game's page.
+    Game(i64),
+    Stats,
     Settings,
+}
+
+/// Which games the Library page shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LibView {
+    All,
+    Favourites,
+    Collection(i64),
 }
 
 pub struct PlayApp {
@@ -79,7 +90,8 @@ pub struct PlayApp {
     /// Games launched and not yet confirmed started, and when.
     pub starting: HashMap<i64, f64>,
     /// Games whose process MotionPlay is following.
-    pub running: HashSet<i64>,
+    /// ...and since when (seconds since 1970).
+    pub running: HashMap<i64, i64>,
 
     /// Changes to the shared suite.toml (from any Motion app).
     suite_rx: Receiver<motion_theme::suite::Suite>,
@@ -101,6 +113,12 @@ pub struct PlayApp {
     pub folder_pick: Option<Receiver<Option<PathBuf>>>,
     /// Scan again once the running scan finishes (its settings changed meanwhile).
     pub rescan_after: bool,
+    /// All games, favourites, or one collection.
+    pub lib_view: LibView,
+    /// Your collections (with how many games each holds).
+    pub collections: Vec<crate::db::Collection>,
+    /// The game page's recent sessions: (game, sessions), loaded when the page opens.
+    pub page_sessions: Option<(i64, Vec<crate::db::Session>)>,
 }
 
 /// Look again for details or artwork that weren't found, after this long.
@@ -177,7 +195,7 @@ impl PlayApp {
             launch_tx,
             launch_rx,
             starting: HashMap::new(),
-            running: HashSet::new(),
+            running: HashMap::new(),
             suite_rx: {
                 let (tx, rx) = channel();
                 let wake = ctx.clone();
@@ -196,7 +214,11 @@ impl PlayApp {
             fetcher: crate::metadata::Fetcher::new(&ctx, crate::metadata::Keys::default()),
             folder_pick: None,
             rescan_after: false,
+            lib_view: LibView::All,
+            collections: Vec::new(),
+            page_sessions: None,
         };
+        app.collections = app.db.collections();
         app.fetcher.set_keys(app.keys());
         if let Some(problem) = db_problem {
             app.toast(problem, 0.0);
@@ -586,8 +608,14 @@ impl PlayApp {
             .games
             .iter()
             .filter(|g| !g.hidden)
+            .filter(|g| match self.lib_view {
+                LibView::All => true,
+                LibView::Favourites => g.favourite,
+                LibView::Collection(c) => g.collections.contains(&c),
+            })
             .filter(|g| self.settings.store_filter.as_ref().is_none_or(|s| *s == g.provider))
             .filter(|g| !self.settings.installed_only || g.installed)
+            .filter(|g| self.settings.genre_filter.as_ref().is_none_or(|want| g.details.genres.iter().any(|x| x.eq_ignore_ascii_case(want))))
             .filter(|g| {
                 let name = g.name.to_lowercase();
                 words.iter().all(|w| name.contains(w.as_str()))
@@ -600,8 +628,23 @@ impl PlayApp {
                 b.last_played.unwrap_or(0).cmp(&a.last_played.unwrap_or(0)).then_with(|| a.sort_name.cmp(&b.sort_name))
             }),
             Sort::RecentlyAdded => shown.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| b.id.cmp(&a.id))),
+            Sort::MostPlayed => shown.sort_by(|a, b| b.total_playtime().cmp(&a.total_playtime()).then_with(|| a.sort_name.cmp(&b.sort_name))),
         }
         shown
+    }
+
+    /// Every genre in the library (for the genre filter), A–Z.
+    pub fn genres(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for g in self.games.iter().filter(|g| !g.hidden) {
+            for genre in &g.details.genres {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(genre)) {
+                    out.push(genre.clone());
+                }
+            }
+        }
+        out.sort_by_key(|g| g.to_lowercase());
+        out
     }
 
     pub fn game(&self, id: i64) -> Option<&Game> {
@@ -610,9 +653,99 @@ impl PlayApp {
 
     fn reload_games(&mut self) {
         self.games = self.db.load_games();
+        self.collections = self.db.collections();
         if self.selected.is_some_and(|id| self.game(id).is_none()) {
             self.selected = None;
         }
+        if let LibView::Collection(c) = self.lib_view {
+            if !self.collections.iter().any(|x| x.id == c) {
+                self.lib_view = LibView::All;
+            }
+        }
+        if let Route::Game(id) = self.route {
+            if self.game(id).is_none() {
+                self.route = Route::Library;
+            }
+        }
+        self.page_sessions = None; // reloaded by the game page when needed
+    }
+
+    /// For the test hook: reload after writing to the database directly.
+    pub fn reload_for_tests(&mut self) {
+        self.reload_games();
+    }
+
+    // ------------------------------------------------------------ game page, favourites, collections
+
+    pub fn open_game(&mut self, id: i64, now: f64) {
+        self.selected = Some(id);
+        self.go(Route::Game(id), now);
+    }
+
+    /// The game page's latest sessions (loaded once per visit).
+    pub fn recent_sessions(&mut self, id: i64) -> Vec<crate::db::Session> {
+        if self.page_sessions.as_ref().is_none_or(|(g, _)| *g != id) {
+            self.page_sessions = Some((id, self.db.sessions_for(id, 6)));
+        }
+        self.page_sessions.as_ref().map(|(_, s)| s.clone()).unwrap_or_default()
+    }
+
+    pub fn toggle_favourite(&mut self, id: i64) {
+        let on = !self.game(id).is_some_and(|g| g.favourite);
+        self.db.set_favourite(id, on);
+        self.reload_games();
+    }
+
+    pub fn set_in_collection(&mut self, collection: i64, game: i64, on: bool) {
+        self.db.set_in_collection(collection, game, on);
+        self.reload_games();
+    }
+
+    /// Makes a collection (and puts a game in it, when one is given).
+    pub fn create_collection(&mut self, name: &str, game: Option<i64>, now: f64) {
+        match self.db.create_collection(name) {
+            Ok(id) => {
+                if let Some(g) = game {
+                    self.db.set_in_collection(id, g, true);
+                }
+                self.reload_games();
+                if game.is_none() {
+                    self.lib_view = LibView::Collection(id);
+                    self.go(Route::Library, now);
+                }
+                self.toast(format!("Made the collection “{}”.", name.trim()), now);
+            }
+            Err(e) => self.toast(format!("Couldn't make the collection: {e}"), now),
+        }
+    }
+
+    pub fn rename_collection(&mut self, id: i64, name: &str, now: f64) {
+        if let Err(e) = self.db.rename_collection(id, name) {
+            self.toast(format!("Couldn't rename it: {e}"), now);
+        }
+        self.reload_games();
+    }
+
+    pub fn delete_collection(&mut self, id: i64, now: f64) {
+        let name = self.collections.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+        match self.db.delete_collection(id) {
+            Ok(()) => self.toast(format!("Deleted “{name}”. Its games are still in your library."), now),
+            Err(e) => self.toast(format!("Couldn't delete it: {e}"), now),
+        }
+        if self.lib_view == LibView::Collection(id) {
+            self.lib_view = LibView::All;
+        }
+        self.reload_games();
+    }
+
+    /// Shows the library: all games, favourites, or a collection.
+    pub fn show_library(&mut self, view: LibView, now: f64) {
+        if self.lib_view != view {
+            self.lib_view = view;
+            self.library_since = Some(now); // cards cascade in again
+            self.route_since = now;
+        }
+        self.go(Route::Library, now);
     }
 
     /// The gradient behind a cover-less game (rebuilt when switching light/dark).
@@ -641,7 +774,7 @@ impl PlayApp {
     }
 
     pub fn is_running(&self, id: i64) -> bool {
-        self.running.contains(&id)
+        self.running.contains_key(&id)
     }
 
     /// Starts a game through its provider.
@@ -661,40 +794,59 @@ impl PlayApp {
         match providers::find(&game.provider).launch(&game) {
             Ok(plan) => {
                 self.starting.insert(id, now);
-                launch::start(&self.ctx, self.launch_tx.clone(), id, plan);
+                launch::start(&self.ctx, self.launch_tx.clone(), id, plan, Self::game_folder(&game));
             }
             Err(why) => self.toast(why, now),
         }
     }
 
+    /// The folder the game's own process runs from (watched for play time).
+    pub fn game_folder(game: &Game) -> Option<PathBuf> {
+        if matches!(game.provider.as_str(), providers::manual::ID | providers::folders::ID) {
+            let l = ManualLaunch::from_game(game);
+            if !l.cwd.trim().is_empty() {
+                return Some(PathBuf::from(l.cwd.trim()));
+            }
+            let t = PathBuf::from(l.target.trim().trim_matches('"'));
+            let ext = t.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            // A shortcut's own folder (the Desktop, say) isn't the game's folder.
+            return matches!(ext.as_str(), "exe" | "bat" | "cmd").then(|| t.parent().map(Path::to_path_buf)).flatten();
+        }
+        game.install_dir.as_deref().map(PathBuf::from).filter(|d| d.is_dir())
+    }
+
     fn poll_launches(&mut self, ctx: &egui::Context, now: f64) {
         while let Ok(event) = self.launch_rx.try_recv() {
             match event {
-                LaunchEvent::Started { game_id, tracked } => {
+                LaunchEvent::Started { game_id } => {
                     let when = crate::paths::now_secs();
                     self.db.set_last_played(game_id, when);
                     if let Some(g) = self.games.iter_mut().find(|g| g.id == game_id) {
                         g.last_played = Some(when);
                     }
-                    if tracked {
-                        self.starting.remove(&game_id);
-                        self.running.insert(game_id);
-                    }
-                    // Otherwise it was started through something else (a store
-                    // link): it keeps saying "Starting…" for a moment, then
-                    // there's nothing more to follow.
                     if self.settings.minimise_on_launch && !crate::test_offscreen() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         crate::window::trim_memory_soon(self.hwnd);
                     }
                 }
+                LaunchEvent::Playing { game_id, since } => {
+                    self.starting.remove(&game_id);
+                    self.running.insert(game_id, since);
+                }
                 LaunchEvent::Failed { game_id, why } => {
                     self.starting.remove(&game_id);
                     self.toast(why, now);
                 }
-                LaunchEvent::Exited { game_id } => {
+                LaunchEvent::Exited { game_id, session } => {
                     self.starting.remove(&game_id);
                     self.running.remove(&game_id);
+                    if let Some((start, end)) = session {
+                        if self.db.add_session(game_id, start, end) {
+                            let name = self.game(game_id).map(|g| g.name.clone()).unwrap_or_default();
+                            self.reload_games();
+                            self.toast(format!("You played {name} for {}.", crate::game::playtime_text(end - start)), now);
+                        }
+                    }
                 }
             }
         }
@@ -958,8 +1110,24 @@ impl PlayApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, now: f64) {
-        if self.editor.is_some() || self.overlay.confirm.is_some() {
+        if self.editor.is_some() || self.overlay.confirm.is_some() || self.overlay.name.is_some() {
             return; // dialogs handle their own keys
+        }
+        // Back: Esc, Alt+Left or the mouse's back button, from a game page.
+        let back = ctx.input(|i| {
+            (i.key_pressed(Key::Escape) && ctx.memory(|m| m.focused().is_none()))
+                || (i.modifiers.alt && i.key_pressed(Key::ArrowLeft))
+                || i.pointer.button_pressed(egui::PointerButton::Extra1)
+        });
+        if back && matches!(self.route, Route::Game(_)) {
+            self.reveal_selected = true;
+            self.go(Route::Library, now);
+            return;
+        }
+        if let Route::Game(id) = self.route {
+            if ctx.input(|i| i.key_pressed(Key::Enter)) && ctx.memory(|m| m.focused().is_none()) {
+                self.play(id, now);
+            }
         }
         let (find, add) = ctx.input(|i| (i.modifiers.command && i.key_pressed(Key::F), i.modifiers.command && i.key_pressed(Key::N)));
         if find {
@@ -1011,13 +1179,15 @@ impl eframe::App for PlayApp {
                 self.sidebar(ui, now);
             });
 
+        // The game page runs edge to edge (its banner fills the top); other pages have margins.
+        let route = self.route;
+        let margin = if matches!(route, Route::Game(_)) {
+            Margin::ZERO
+        } else {
+            Margin { left: 40, right: 40, top: 30, bottom: 0 }
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(self.content_fill()).inner_margin(Margin {
-                left: 40,
-                right: 40,
-                top: 30,
-                bottom: 0,
-            }))
+            .frame(egui::Frame::new().fill(self.content_fill()).inner_margin(margin))
             .show(ui, |ui| {
                 let t = anim::progress(now, self.route_since, PAGE_SECS, self.reduced);
                 if t < 1.0 {
@@ -1025,18 +1195,23 @@ impl eframe::App for PlayApp {
                 }
                 let e = anim::ease_out_cubic(t);
                 ui.set_opacity(e);
-                let route = self.route;
                 let salt = match route {
-                    Route::Library => "library",
-                    Route::Settings => "settings",
+                    Route::Library => format!("library-{:?}", self.lib_view),
+                    Route::Game(id) => format!("game-{id}"),
+                    Route::Stats => "stats".to_string(),
+                    Route::Settings => "settings".to_string(),
                 };
                 egui::ScrollArea::vertical()
                     .id_salt(salt)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.add_space(14.0 * (1.0 - e));
+                        if !matches!(route, Route::Game(_)) {
+                            ui.add_space(14.0 * (1.0 - e));
+                        }
                         match route {
                             Route::Library => self.library_page(ui, now),
+                            Route::Game(id) => self.game_page(ui, id, now, e),
+                            Route::Stats => self.stats_page(ui, now),
                             Route::Settings => self.settings_page(ui, now),
                         }
                         ui.add_space(36.0);

@@ -164,6 +164,11 @@ mod tests {
             overrides: Default::default(),
             meta_fetched_at: None,
             art_checked_at: None,
+            install_size: None,
+            imported_playtime_s: 0,
+            playtime_s: 0,
+            play_count: 0,
+            collections: Vec::new(),
         }
     }
 

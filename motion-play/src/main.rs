@@ -19,6 +19,7 @@ mod secrets;
 mod settings;
 mod shellicon;
 mod testhook;
+mod tracker;
 mod ui;
 mod window;
 

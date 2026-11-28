@@ -5,7 +5,9 @@
 //! same style as MotionHub.
 
 pub mod editor;
+pub mod game_page;
 pub mod library;
+pub mod stats;
 pub mod overlay;
 pub mod settings_page;
 pub mod sidebar;
@@ -83,6 +85,14 @@ pub enum Glyph {
     Letters(&'static str),
     /// Stacked folders: games found in your game folders.
     Folders,
+    /// Bars: the Stats page.
+    Chart,
+    /// A heart outline (Favourites; drawn by `game_page::heart`).
+    Heart,
+    /// Stacked cards: a collection.
+    Stack,
+    /// Rows: list view.
+    List,
 }
 
 /// The mark drawn on a card for a game's store.
@@ -182,6 +192,24 @@ pub fn glyph(p: &Painter, g: Glyph, c: Pos2, s: f32, color: Color32) {
             p.add(egui::Shape::line(back, st));
             let front = vec![at(-6.5, -3.5), at(-2.5, -3.5), at(-1.2, -2.0), at(5.0, -2.0), at(5.0, 5.5), at(-6.5, 5.5)];
             p.add(egui::Shape::closed_line(front, st));
+        }
+        Glyph::Chart => {
+            for (x, h) in [(-5.0, 5.0), (0.0, 10.0), (5.0, 7.0)] {
+                p.line_segment([at(x, 6.0), at(x, 6.0 - h)], Stroke::new(w * 1.5, color));
+            }
+        }
+        Glyph::Heart => game_page::heart(p, c, 7.0 * k, color, 0.0),
+        Glyph::Stack => {
+            let back = Rect::from_center_size(at(1.5, -1.5), vec2(10.0 * k, 10.0 * k));
+            p.rect_stroke(back, CornerRadius::same((2.0 * k) as u8), Stroke::new(w * 0.8, color.gamma_multiply(0.6)), StrokeKind::Middle);
+            let front = Rect::from_center_size(at(-1.5, 1.5), vec2(10.0 * k, 10.0 * k));
+            p.rect_stroke(front, CornerRadius::same((2.0 * k) as u8), st, StrokeKind::Middle);
+        }
+        Glyph::List => {
+            for y in [-4.5, 0.0, 4.5] {
+                p.circle_filled(at(-5.5, y), 1.1 * k, color);
+                p.line_segment([at(-2.5, y), at(6.5, y)], st);
+            }
         }
         Glyph::Image => {
             let r = Rect::from_center_size(c, vec2(14.0 * k, 11.0 * k));

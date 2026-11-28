@@ -9,6 +9,8 @@
 //! * `uninstalled <n>` – shows that card as not installed (memory only)
 //! * `select <n>`, `search <text>`, `sort name|played|added`, `theme <id>`
 //! * `tab <0|1|2>` – switches the open editor's tab (`tab 2.1` = Artwork, Banner)
+//! * `page stats`, `game <n>`, `list on|off`, `fav <n>`, `collect <n> <name>`,
+//!   `session <n> <minutes> <days ago>` (adds a past session to the test library)
 //! * `close` – closes any dialog
 //! * `wait [seconds]` – lets animations finish (default 0.6 s)
 //!
@@ -74,7 +76,48 @@ impl PlayApp {
                 });
             }
             "wait" => self.test.resume_at = now + arg.parse::<f64>().unwrap_or(0.6),
-            "page" => self.go(if arg == "settings" { Route::Settings } else { Route::Library }, now),
+            "page" => self.go(
+                match arg {
+                    "settings" => Route::Settings,
+                    "stats" => Route::Stats,
+                    _ => Route::Library,
+                },
+                now,
+            ),
+            "game" => {
+                if let Some(id) = nth(self) {
+                    self.open_game(id, now);
+                }
+            }
+            "list" => self.settings.list_view = arg != "off",
+            "fav" => {
+                if let Some(id) = nth(self) {
+                    self.toggle_favourite(id);
+                }
+            }
+            // `collect <n> <name>`: puts card n in a collection (made if needed).
+            "collect" => {
+                if let Some((n, name)) = arg.split_once(' ') {
+                    let game = n.parse::<usize>().ok().and_then(|n| self.visible_games().get(n).map(|g| g.id));
+                    let existing = self.collections.iter().find(|c| c.name == name).map(|c| c.id);
+                    match (existing, game) {
+                        (Some(c), Some(g)) => self.set_in_collection(c, g, true),
+                        (None, g) => self.create_collection(name, g, now),
+                        _ => {}
+                    }
+                }
+            }
+            // `session <n> <minutes> <days ago>`: a past play session, for the stats.
+            "session" => {
+                let parts: Vec<i64> = arg.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if let [n, mins, days] = parts.as_slice() {
+                    if let Some(g) = self.visible_games().get(*n as usize).map(|g| g.id) {
+                        let start = crate::paths::now_secs() - days * 86_400 - mins * 60;
+                        self.db.add_session(g, start, start + mins * 60);
+                        self.reload_for_tests();
+                    }
+                }
+            }
             "add" => self.open_editor_new(None, now),
             "edit" => {
                 if let Some(id) = nth(self) {

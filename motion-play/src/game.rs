@@ -35,6 +35,15 @@ pub struct Game {
     pub meta_fetched_at: Option<i64>,
     /// When missing artwork was last looked for (None = never).
     pub art_checked_at: Option<i64>,
+    /// Bytes on disk, when the store says.
+    pub install_size: Option<u64>,
+    /// Play time the store knows about (Steam), in seconds.
+    pub imported_playtime_s: i64,
+    /// Play time MotionPlay tracked, in seconds, and how many sessions.
+    pub playtime_s: i64,
+    pub play_count: i64,
+    /// The collections it's in.
+    pub collections: Vec<i64>,
 }
 
 /// The four kinds of artwork a game can have.
@@ -70,6 +79,12 @@ impl ArtKind {
 }
 
 impl Game {
+    /// Total play time in seconds. Steam's own total already includes time
+    /// played through MotionPlay, so the larger of the two is used, not the sum.
+    pub fn total_playtime(&self) -> i64 {
+        self.playtime_s.max(self.imported_playtime_s)
+    }
+
     pub fn art(&self, kind: ArtKind) -> Option<&String> {
         match kind {
             ArtKind::Cover => self.cover.as_ref(),
@@ -113,6 +128,35 @@ impl Details {
             "genres" => self.genres = split_genres(value),
             _ => {}
         }
+    }
+}
+
+/// 0 → "No time yet", 2700 → "45 min", 9000 → "2.5 hours", 360000 → "100 hours".
+pub fn playtime_text(secs: i64) -> String {
+    match secs {
+        ..=59 => "No time yet".to_string(),
+        60..=3599 => format!("{} min", secs / 60),
+        3600..=35_999 => {
+            let h = secs as f64 / 3600.0;
+            if (h - h.round()).abs() < 0.05 {
+                format!("{} hour{}", h.round(), if h.round() == 1.0 { "" } else { "s" })
+            } else {
+                format!("{h:.1} hours")
+            }
+        }
+        _ => format!("{} hours", secs / 3600),
+    }
+}
+
+/// 5_368_709_120 → "5.0 GB".
+pub fn size_text(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} GB", b / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.0} MB", b / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KB", (b / 1024.0).max(1.0))
     }
 }
 
@@ -241,6 +285,17 @@ mod tests {
         d.apply("developer", "Me");
         assert_eq!(d.genres, vec!["A", "B"]);
         assert_eq!(d.fields()[1].1, "Me");
+    }
+
+    #[test]
+    fn time_and_size_text() {
+        assert_eq!(playtime_text(10), "No time yet");
+        assert_eq!(playtime_text(2700), "45 min");
+        assert_eq!(playtime_text(3600), "1 hour");
+        assert_eq!(playtime_text(9000), "2.5 hours");
+        assert_eq!(playtime_text(360_000), "100 hours");
+        assert_eq!(size_text(5_368_709_120), "5.0 GB");
+        assert_eq!(size_text(3_145_728), "3 MB");
     }
 
     #[test]

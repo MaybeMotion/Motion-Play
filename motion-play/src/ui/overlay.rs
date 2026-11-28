@@ -14,32 +14,153 @@ const TOAST_IN: f64 = 0.34;
 const TOAST_HOLD: f64 = 3.4;
 const TOAST_OUT: f64 = 0.3;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum ConfirmKind {
+    RemoveGame(i64),
+    DeleteCollection(i64),
+}
+
 #[derive(Clone)]
 pub struct Confirm {
-    pub game_id: i64,
+    pub kind: ConfirmKind,
     pub name: String,
     since: f64,
-    /// When it started closing, and whether Remove was pressed.
+    /// When it started closing, and whether the red button was pressed.
     closing: Option<(f64, bool)>,
 }
 
 impl Confirm {
     pub fn new(game_id: i64, name: String, now: f64) -> Self {
-        Self { game_id, name, since: now, closing: None }
+        Self { kind: ConfirmKind::RemoveGame(game_id), name, since: now, closing: None }
+    }
+
+    pub fn delete_collection(id: i64, name: String, now: f64) -> Self {
+        Self { kind: ConfirmKind::DeleteCollection(id), name, since: now, closing: None }
+    }
+}
+
+/// What the name dialog is for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum NameFor {
+    /// A new collection (and a game to put in it, when made from a game's menu).
+    NewCollection(Option<i64>),
+    RenameCollection(i64),
+}
+
+/// A small dialog asking for one name.
+pub struct NameDialog {
+    pub what: NameFor,
+    pub text: String,
+    since: f64,
+    closing: Option<(f64, bool)>,
+    focus: bool,
+}
+
+impl NameDialog {
+    pub fn new(what: NameFor, text: String, now: f64) -> Self {
+        Self { what, text, since: now, closing: None, focus: true }
     }
 }
 
 #[derive(Default)]
 pub struct Overlays {
     pub confirm: Option<Confirm>,
+    pub name: Option<NameDialog>,
     pub toast: Option<(String, f64)>,
 }
 
 impl PlayApp {
     pub fn draw_overlays(&mut self, ctx: &egui::Context, now: f64) {
         self.draw_confirm(ctx, now);
+        self.draw_name_dialog(ctx, now);
         self.draw_drop_hint(ctx);
         self.draw_toast(ctx, now);
+    }
+
+    pub fn ask_new_collection(&mut self, game: Option<i64>, now: f64) {
+        self.overlay.name = Some(NameDialog::new(NameFor::NewCollection(game), String::new(), now));
+    }
+
+    pub fn ask_rename_collection(&mut self, id: i64, now: f64) {
+        let name = self.collections.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+        self.overlay.name = Some(NameDialog::new(NameFor::RenameCollection(id), name, now));
+    }
+
+    pub fn ask_delete_collection(&mut self, id: i64, now: f64) {
+        let name = self.collections.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+        self.overlay.confirm = Some(Confirm::delete_collection(id, name, now));
+    }
+
+    fn draw_name_dialog(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(mut d) = self.overlay.name.take() else { return };
+        let reduced = self.reduced;
+        let open_t = match d.closing {
+            Some((since, _)) => 1.0 - anim::progress(now, since, DIALOG_OUT, reduced),
+            None => anim::progress(now, d.since, DIALOG_IN, reduced),
+        };
+        if let Some((_, ok)) = d.closing {
+            if open_t <= 0.0 {
+                if ok {
+                    match d.what {
+                        NameFor::NewCollection(game) => self.create_collection(&d.text, game, now),
+                        NameFor::RenameCollection(id) => self.rename_collection(id, &d.text, now),
+                    }
+                }
+                return;
+            }
+        }
+        if open_t < 1.0 || d.closing.is_some() {
+            ctx.request_repaint();
+        }
+        let pal = self.pal.clone();
+        let screen = ctx.content_rect();
+        let e = anim::ease_out_cubic(open_t);
+        let (width, height, pad) = (440.0, 214.0, 28.0);
+        let (title, action) = match d.what {
+            NameFor::NewCollection(_) => ("New collection", "Create"),
+            NameFor::RenameCollection(_) => ("Rename collection", "Rename"),
+        };
+        let (mut cancel, mut ok) = (false, false);
+        egui::Area::new(Id::unique("name-dialog"))
+            .order(Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui: &mut Ui| {
+                let backdrop = ui.interact(screen, Id::unique("name-backdrop"), Sense::click());
+                ui.painter().rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha((150.0 * e) as u8));
+                cancel |= backdrop.clicked();
+                ui.multiply_opacity(e);
+                let scale = 0.95 + 0.05 * anim::ease_out_back(open_t);
+                let card = Rect::from_center_size(screen.center() + vec2(SIDEBAR_WIDTH / 2.0, 12.0 * (1.0 - e)), vec2(width, height) * scale);
+                ui.interact(card, Id::unique("name-card"), Sense::click());
+                let p = ui.painter().clone();
+                p.add(Shadow { offset: [0, 18], blur: 50, spread: 0, color: pal.shadow }.as_shape(card, CornerRadius::same(18)));
+                p.rect_filled(card, CornerRadius::same(18), mix(pal.background, pal.surface, 0.35));
+                p.rect_stroke(card, CornerRadius::same(18), Stroke::new(1.0, pal.border), StrokeKind::Inside);
+                p.text(pos2(card.left() + pad, card.top() + pad), Align2::LEFT_TOP, title, semibold(21.0), pal.text);
+                let field = Rect::from_min_size(pos2(card.left() + pad, card.top() + pad + 44.0), vec2(card.width() - pad * 2.0, 40.0));
+                let r = super::text_field(ui, &pal, field, Id::unique("name-field"), &mut d.text, "e.g. Co-op with friends", None, reduced);
+                if d.focus && open_t > 0.5 {
+                    d.focus = false;
+                    r.request_focus();
+                }
+                let by = card.bottom() - pad - 40.0;
+                let aw = button_width(ui, action, false);
+                let ab = Rect::from_min_size(pos2(card.right() - pad - aw, by), vec2(aw, 40.0));
+                ok |= action_button(ui, ab, Id::unique("name-ok"), action, None, Kind::Primary, !d.text.trim().is_empty(), &pal).clicked();
+                let cw = button_width(ui, "Cancel", false);
+                let cb = Rect::from_min_size(pos2(ab.left() - 10.0 - cw, by), vec2(cw, 40.0));
+                cancel |= action_button(ui, cb, Id::unique("name-cancel"), "Cancel", None, Kind::Ghost, true, &pal).clicked();
+            });
+        if d.closing.is_none() {
+            let (esc, enter) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
+            if (ok || enter) && !d.text.trim().is_empty() {
+                d.closing = Some((now, true));
+            } else if cancel || esc {
+                d.closing = Some((now, false));
+            }
+        }
+        self.overlay.name = Some(d);
     }
 
     fn draw_confirm(&mut self, ctx: &egui::Context, now: f64) {
@@ -53,7 +174,10 @@ impl PlayApp {
             if open_t <= 0.0 {
                 self.overlay.confirm = None;
                 if confirmed {
-                    self.remove_game(c.game_id, now);
+                    match c.kind {
+                        ConfirmKind::RemoveGame(id) => self.remove_game(id, now),
+                        ConfirmKind::DeleteCollection(id) => self.delete_collection(id, now),
+                    }
                 }
                 return;
             }
@@ -68,7 +192,18 @@ impl PlayApp {
         let (mut cancel, mut confirm) = (false, false);
         let width = 460.0;
         let pad = 28.0;
-        let body = "It's only removed from MotionPlay. The game's files stay exactly where they are, and you can add it again any time.";
+        let (title, body, action) = match c.kind {
+            ConfirmKind::RemoveGame(_) => (
+                format!("Remove {}?", c.name),
+                "It's only removed from MotionPlay. The game's files stay exactly where they are, and you can add it again any time.",
+                "Remove",
+            ),
+            ConfirmKind::DeleteCollection(_) => (
+                format!("Delete “{}”?", c.name),
+                "Only the collection goes. Its games stay in your library.",
+                "Delete",
+            ),
+        };
         let body_g = ctx.fonts_mut(|f| {
             let mut job = egui::text::LayoutJob::simple(body.to_string(), regular(14.0), pal.muted, width - pad * 2.0);
             job.wrap.max_rows = 4;
@@ -97,14 +232,14 @@ impl PlayApp {
                 p.rect_stroke(card, CornerRadius::same(18), Stroke::new(1.0, pal.border), StrokeKind::Inside);
 
                 let x = card.left() + pad;
-                let title = super::wrapped(ui, &format!("Remove {}?", c.name), semibold(21.0), pal.text, width - pad * 2.0, 1);
+                let title = super::wrapped(ui, &title, semibold(21.0), pal.text, width - pad * 2.0, 1);
                 p.galley(pos2(x, card.top() + pad), title, pal.text);
                 p.galley(pos2(x, card.top() + pad + 40.0), body_g, pal.muted);
 
                 let by = card.bottom() - pad - 40.0;
-                let rw = button_width(ui, "Remove", false);
+                let rw = button_width(ui, action, false);
                 let rb = Rect::from_min_size(pos2(card.right() - pad - rw, by), vec2(rw, 40.0));
-                confirm = action_button(ui, rb, Id::unique("confirm-yes"), "Remove", None, Kind::Danger, true, &pal).clicked();
+                confirm = action_button(ui, rb, Id::unique("confirm-yes"), action, None, Kind::Danger, true, &pal).clicked();
                 let cw = button_width(ui, "Cancel", false);
                 let cb = Rect::from_min_size(pos2(rb.left() - 10.0 - cw, by), vec2(cw, 40.0));
                 cancel |= action_button(ui, cb, Id::unique("confirm-no"), "Cancel", None, Kind::Ghost, true, &pal).clicked();
