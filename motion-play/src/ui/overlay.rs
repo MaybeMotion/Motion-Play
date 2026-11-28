@@ -179,7 +179,7 @@ impl PlayApp {
             let alpha = t.clamp(0.0, 1.0);
             let p = ui.painter();
             p.add(Shadow { offset: [0, 10], blur: 30, spread: 0, color: pal.shadow.gamma_multiply(alpha) }.as_shape(r, CornerRadius::same(14)));
-            p.rect_filled(r, CornerRadius::same(14), mix(pal.background, pal.surface, 0.7).gamma_multiply(alpha));
+            p.rect_filled(r, CornerRadius::same(14), mix(mix(pal.background, pal.surface, 0.9), pal.text, 0.05).gamma_multiply(alpha));
             p.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, pal.border.gamma_multiply(alpha)), StrokeKind::Inside);
             p.galley(pos2(r.left() + 20.0, r.top() + 13.0), g, pal.text.gamma_multiply(alpha));
         });

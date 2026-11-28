@@ -74,6 +74,19 @@ pub enum Glyph {
     Play,
     Folder,
     Image,
+    Download,
+    /// Store marks: simple drawings, not the stores' real logos.
+    Steam,
+    Epic,
+}
+
+/// The mark drawn on a card for a game's store.
+pub fn store_glyph(provider: &str) -> Glyph {
+    match provider {
+        crate::providers::steam::ID => Glyph::Steam,
+        crate::providers::epic::ID => Glyph::Epic,
+        _ => Glyph::Folder,
+    }
 }
 
 /// Simple line icons, drawn so they stay sharp at any size. `s` is about 16.
@@ -118,6 +131,28 @@ pub fn glyph(p: &Painter, g: Glyph, c: Pos2, s: f32, color: Color32) {
         Glyph::Folder => {
             let pts = vec![at(-6.5, -4.5), at(-2.0, -4.5), at(-0.5, -3.0), at(6.5, -3.0), at(6.5, 5.0), at(-6.5, 5.0)];
             p.add(egui::Shape::closed_line(pts, st));
+        }
+        Glyph::Download => {
+            p.line_segment([at(0.0, -6.5), at(0.0, 2.5)], st);
+            p.line_segment([at(-4.0, -1.5), at(0.0, 2.5)], st);
+            p.line_segment([at(4.0, -1.5), at(0.0, 2.5)], st);
+            p.line_segment([at(-6.0, 6.5), at(6.0, 6.5)], st);
+        }
+        Glyph::Steam => {
+            // A ring with a small wheel and a rod: a nod to Steam's piston.
+            p.circle_stroke(c, 6.8 * k, st);
+            p.circle_stroke(at(2.4, -2.0), 2.3 * k, st);
+            p.line_segment([at(0.6, -0.4), at(-4.5, 3.6)], Stroke::new(w * 1.2, color));
+            p.circle_filled(at(-4.5, 3.6), 1.4 * k, color);
+        }
+        Glyph::Epic => {
+            // A shield with an "E".
+            let shield = vec![at(-5.5, -7.0), at(5.5, -7.0), at(5.5, 3.5), at(0.0, 7.5), at(-5.5, 3.5)];
+            p.add(egui::Shape::closed_line(shield, st));
+            p.line_segment([at(-2.2, -3.8), at(-2.2, 2.6)], st);
+            p.line_segment([at(-2.2, -3.8), at(2.4, -3.8)], st);
+            p.line_segment([at(-2.2, -0.6), at(1.8, -0.6)], st);
+            p.line_segment([at(-2.2, 2.6), at(2.4, 2.6)], st);
         }
         Glyph::Image => {
             let r = Rect::from_center_size(c, vec2(14.0 * k, 11.0 * k));

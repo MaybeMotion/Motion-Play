@@ -79,6 +79,16 @@ pub struct Settings {
     pub sort: Sort,
     /// Minimise MotionPlay when a game starts, so it uses next to nothing while you play.
     pub minimise_on_launch: bool,
+    /// Your own Steam Web API key (shows games you own but haven't installed).
+    /// Stored encrypted for your Windows account.
+    #[serde(with = "crate::secrets::field")]
+    pub steam_api_key: String,
+    /// SteamID64 to list owned games for; empty = the account signed in to Steam here.
+    pub steam_id: String,
+    /// Library filter: only this store's games (None = every store).
+    pub store_filter: Option<String>,
+    /// Library filter: hide games that aren't installed.
+    pub installed_only: bool,
 }
 
 impl Default for Settings {
@@ -91,6 +101,10 @@ impl Default for Settings {
             cover_size: CoverSize::Medium,
             sort: Sort::Name,
             minimise_on_launch: true,
+            steam_api_key: String::new(),
+            steam_id: String::new(),
+            store_filter: None,
+            installed_only: false,
         }
     }
 }
@@ -131,5 +145,15 @@ mod tests {
         assert!(s.follow_suite);
         let round: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
         assert_eq!(round.cover_size, CoverSize::Medium);
+    }
+
+    #[test]
+    fn api_keys_are_stored_encrypted() {
+        let s = Settings { steam_api_key: "MYKEY123".into(), ..Default::default() };
+        let text = toml::to_string(&s).unwrap();
+        assert!(!text.contains("MYKEY123"));
+        assert!(text.contains("dpapi:"));
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.steam_api_key, "MYKEY123");
     }
 }

@@ -85,7 +85,30 @@ pub struct PlayApp {
     suite_rx: Receiver<motion_theme::suite::Suite>,
     /// Automated UI checks (test copies only).
     pub test: crate::testhook::TestHook,
+
+    /// A store scan in progress.
+    scan_rx: Option<Receiver<Vec<crate::scan::ProviderScan>>>,
+    /// When the last scan started (UI clock), and whether one has finished.
+    last_scan: f64,
+    pub scanned_once: bool,
+    /// What each store reported last time (shown in Settings).
+    pub store_status: Vec<StoreStatus>,
+    /// Whether the window had focus last frame (a rescan runs when you come back).
+    was_focused: bool,
 }
+
+/// One store's state, for Settings.
+#[derive(Clone, Debug)]
+pub struct StoreStatus {
+    pub name: &'static str,
+    pub availability: providers::Availability,
+    pub installed: usize,
+    pub owned: usize,
+    pub problem: Option<String>,
+}
+
+/// Rescan when the window comes back into focus, at most this often.
+const RESCAN_ON_FOCUS_SECS: f64 = 90.0;
 
 impl PlayApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -156,13 +179,91 @@ impl PlayApp {
                 rx
             },
             test: Default::default(),
+            scan_rx: None,
+            last_scan: 0.0,
+            scanned_once: false,
+            store_status: Vec::new(),
+            was_focused: true,
         };
         if let Some(problem) = db_problem {
             app.toast(problem, 0.0);
         }
         app.test_seed();
         app.apply_theme(&ctx);
+        app.start_scan(0.0);
         app
+    }
+
+    // ------------------------------------------------------------ store scans
+
+    pub fn is_scanning(&self) -> bool {
+        self.scan_rx.is_some()
+    }
+
+    /// Looks for games in every store (in the background).
+    pub fn start_scan(&mut self, now: f64) {
+        if self.scan_rx.is_some() || std::env::var_os("MOTIONPLAY_NO_SCAN").is_some() {
+            return;
+        }
+        let ctx = providers::ScanCtx {
+            steam_api_key: self.settings.steam_api_key.clone(),
+            steam_id: self.settings.steam_id.clone(),
+            ..Default::default()
+        };
+        self.last_scan = now;
+        self.scan_rx = Some(crate::scan::spawn(&self.ctx, ctx));
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context, now: f64) {
+        // Coming back to the window: look again (you may have installed something).
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused && now - self.last_scan > RESCAN_ON_FOCUS_SECS {
+            self.start_scan(now);
+        }
+        self.was_focused = focused;
+
+        let Some(rx) = &self.scan_rx else { return };
+        let Ok(results) = rx.try_recv() else { return };
+        self.scan_rx = None;
+        let first = !self.scanned_once;
+        self.scanned_once = true;
+        let mut added = 0;
+        let mut problems = Vec::new();
+        self.store_status.clear();
+        for r in results {
+            let mut status = StoreStatus {
+                name: r.name,
+                availability: r.availability.clone(),
+                installed: 0,
+                owned: 0,
+                problem: r.owned_problem.clone(),
+            };
+            match &r.games {
+                Ok(games) => {
+                    status.installed = games.iter().filter(|g| g.installed).count();
+                    status.owned = if r.owned_known { games.len() } else { 0 };
+                    match self.db.sync_provider(r.provider, games, r.owned_known) {
+                        Ok(rep) => added += rep.added,
+                        Err(e) => problems.push(format!("{}: {e}", r.name)),
+                    }
+                }
+                Err(e) => {
+                    status.problem = Some(e.clone());
+                    problems.push(format!("{}: {e}", r.name));
+                }
+            }
+            if let Some(p) = &r.owned_problem {
+                problems.push(p.clone());
+            }
+            self.store_status.push(status);
+        }
+        self.reload_games();
+        if let Some(p) = problems.first() {
+            self.toast(p.clone(), now);
+        } else if added > 0 {
+            let what = if added == 1 { "1 game".to_string() } else { format!("{added} games") };
+            self.toast(if first { format!("Found {what} in your stores.") } else { format!("Found {what} more.") }, now);
+        }
     }
 
     // ------------------------------------------------------------ theme + backdrop
@@ -308,6 +409,8 @@ impl PlayApp {
             .games
             .iter()
             .filter(|g| !g.hidden)
+            .filter(|g| self.settings.store_filter.as_ref().is_none_or(|s| *s == g.provider))
+            .filter(|g| !self.settings.installed_only || g.installed)
             .filter(|g| {
                 let name = g.name.to_lowercase();
                 words.iter().all(|w| name.contains(w.as_str()))
@@ -351,12 +454,7 @@ impl PlayApp {
 
     /// The file whose icon stands in for missing cover art.
     pub fn icon_file(game: &Game) -> Option<PathBuf> {
-        if game.provider != providers::manual::ID {
-            return None;
-        }
-        let l = ManualLaunch::from_game(game);
-        let t = l.target.trim().trim_matches('"');
-        (!t.is_empty() && !providers::manual::is_link(t)).then(|| PathBuf::from(t))
+        providers::find(&game.provider).icon_file(game)
     }
 
     // ------------------------------------------------------------ launching
@@ -377,6 +475,10 @@ impl PlayApp {
         }
         if self.is_running(id) {
             self.toast(format!("{} is already running.", game.name), now);
+            return;
+        }
+        if !game.installed {
+            self.install(id, now);
             return;
         }
         match providers::find(&game.provider).launch(&game) {
@@ -522,19 +624,64 @@ impl PlayApp {
         }
     }
 
-    /// Opens the folder a game's file is in, with the file selected.
+    /// Opens the folder a game's file is in, with the file selected (or its
+    /// install folder, for store games).
     pub fn open_location(&mut self, id: i64, now: f64) {
-        let Some(path) = self.game(id).and_then(Self::icon_file) else {
-            self.toast("This game doesn't have a file on this PC.", now);
-            return;
-        };
-        if !path.exists() {
-            self.toast(format!("Can't find {}.", path.display()), now);
+        let Some(game) = self.game(id).cloned() else { return };
+        if let Some(path) = Self::icon_file(&game).filter(|p| p.exists()) {
+            let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn();
             return;
         }
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
-            .spawn();
+        match game.install_dir.as_deref().map(PathBuf::from).filter(|d| d.is_dir()) {
+            Some(dir) => {
+                let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            }
+            None => self.toast(format!("{} doesn't have a folder on this PC.", game.name), now),
+        }
+    }
+
+    /// Hands an install to the game's store.
+    pub fn install(&mut self, id: i64, now: f64) {
+        let Some(game) = self.game(id).cloned() else { return };
+        match providers::find(&game.provider).install(&game) {
+            Ok(()) => self.toast(format!("Opening {} to install {}…", providers::find(&game.provider).display_name(), game.name), now),
+            Err(e) => self.toast(e, now),
+        }
+    }
+
+    /// Hands an uninstall to the game's store (which asks for confirmation itself).
+    pub fn uninstall(&mut self, id: i64, now: f64) {
+        let Some(game) = self.game(id).cloned() else { return };
+        if let Err(e) = providers::find(&game.provider).uninstall(&game) {
+            self.toast(e, now);
+        }
+    }
+
+    pub fn open_store_page(&mut self, id: i64, now: f64) {
+        let Some(game) = self.game(id).cloned() else { return };
+        match providers::find(&game.provider).store_page(&game) {
+            Some(url) => {
+                if let Err(e) = providers::open_link(&url) {
+                    self.toast(e, now);
+                }
+            }
+            None => self.toast(format!("{} has no store page.", game.name), now),
+        }
+    }
+
+    pub fn set_hidden(&mut self, id: i64, hidden: bool, now: f64) {
+        let name = self.game(id).map(|g| g.name.clone()).unwrap_or_default();
+        self.db.set_hidden(id, hidden);
+        self.reload_games();
+        if hidden {
+            self.toast(format!("{name} is hidden. Bring it back in Settings › Library."), now);
+        }
+    }
+
+    pub fn unhide_all(&mut self, now: f64) {
+        let n = self.db.unhide_all();
+        self.reload_games();
+        self.toast(format!("{n} game{} shown again.", if n == 1 { " is" } else { "s are" }), now);
     }
 
     /// Several game files dropped at once: add them all.
@@ -645,6 +792,7 @@ impl eframe::App for PlayApp {
         self.follow_suite(&ctx);
         self.step_theme_fade(&ctx, now);
         self.poll_launches(&ctx, now);
+        self.poll_scan(&ctx, now);
         self.handle_drops(&ctx, now);
         self.handle_keys(&ctx, now);
         if self.library_since.is_none() {

@@ -7,6 +7,7 @@ use motion_ui::style::{color, mix, semibold};
 use motion_ui::widgets::{self, card, divider, group_label, row, segmented, toggle};
 
 use crate::app::PlayApp;
+use crate::providers::Availability;
 use crate::settings::{Animations, CoverSize};
 
 impl PlayApp {
@@ -86,6 +87,24 @@ impl PlayApp {
                 }
             });
             divider(ui, &pal);
+            let hidden = self.games.iter().filter(|g| g.hidden).count();
+            let desc = match hidden {
+                0 => "Right-click a game and choose Hide to tuck it away (handy for tools and soundtracks).".to_string(),
+                1 => "1 game is hidden.".to_string(),
+                n => format!("{n} games are hidden."),
+            };
+            if hidden == 0 {
+                // (A row with no control would get the wrong height: use the text-only row.)
+                widgets::info_row(ui, &pal, "Hidden games", &desc);
+            } else {
+                row(ui, &pal, "Hidden games", &desc, |ui| {
+                    if widgets::button(ui, &pal, "Show all", widgets::ButtonKind::Secondary).clicked() {
+                        let now = ui.input(|i| i.time);
+                        self.unhide_all(now);
+                    }
+                });
+            }
+            divider(ui, &pal);
             row(
                 ui,
                 &pal,
@@ -98,6 +117,10 @@ impl PlayApp {
                 },
             );
         });
+
+        // ---- stores
+        group_label(ui, &pal, "Stores");
+        self.stores_card(ui);
 
         // ---- about
         group_label(ui, &pal, "About");
@@ -117,6 +140,114 @@ impl PlayApp {
             );
             divider(ui, &pal);
             widgets::info_row(ui, &pal, &format!("MotionPlay {}", crate::VERSION), "Part of the Motion suite.");
+        });
+    }
+
+    /// What each store found, Rescan, and the optional Steam Web API details.
+    fn stores_card(&mut self, ui: &mut Ui) {
+        let pal = self.pal.clone();
+        let reduced = self.reduced;
+        let now = ui.input(|i| i.time);
+        let statuses = self.store_status.clone();
+        card(ui, &pal, |ui| {
+            let scanning = self.is_scanning();
+            let summary = if scanning {
+                "Checking your stores…".to_string()
+            } else if statuses.is_empty() {
+                "MotionPlay looks for games when it starts and when you come back to it.".to_string()
+            } else {
+                "MotionPlay looks for games when it starts and when you come back to it. Games you add yourself are never touched.".to_string()
+            };
+            row(ui, &pal, "Find games", &summary, |ui| {
+                let label = if scanning { "Checking…" } else { "Rescan now" };
+                if widgets::button(ui, &pal, label, widgets::ButtonKind::Secondary).clicked() && !scanning {
+                    self.start_scan(now);
+                }
+            });
+            for s in &statuses {
+                divider(ui, &pal);
+                let (text, ok) = match (&s.availability, &s.problem) {
+                    (Availability::NotInstalled, _) => (format!("{} isn't installed on this PC.", s.name), true),
+                    (Availability::Problem(p), _) => (p.clone(), false),
+                    (Availability::Ready, problem) => {
+                        let mut t = match s.installed {
+                            0 => "No games installed".to_string(),
+                            1 => "1 game installed".to_string(),
+                            n => format!("{n} games installed"),
+                        };
+                        if s.owned > 0 {
+                            t.push_str(&format!(" · {} owned", s.owned));
+                        }
+                        match problem {
+                            Some(p) => (format!("{t}. {p}"), false),
+                            None => (t, true),
+                        }
+                    }
+                };
+                row(ui, &pal, s.name, &text, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    let c = if !ok {
+                        pal.danger
+                    } else if s.availability == Availability::Ready {
+                        pal.success
+                    } else {
+                        pal.faint
+                    };
+                    ui.painter().circle_filled(rect.center(), 4.0, c);
+                });
+            }
+        });
+
+        ui.add_space(12.0);
+        card(ui, &pal, |ui| {
+            row(
+                ui,
+                &pal,
+                "Steam Web API key (optional)",
+                "Shows the Steam games you own but haven't installed. Get your own key from Steam; it's stored encrypted for your Windows account.",
+                |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(250.0, 36.0), Sense::hover());
+                    let id = Id::unique("steam-key");
+                    let mut key = self.settings.steam_api_key.clone();
+                    let r = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            super::text_field(ui, &pal, rect, id, &mut key, "Paste your key", None, reduced)
+                        })
+                        .inner;
+                    if r.changed() {
+                        self.settings.steam_api_key = key.trim().to_string();
+                        self.settings_changed(false);
+                    }
+                    if r.lost_focus() {
+                        self.start_scan(now);
+                    }
+                    if widgets::button(ui, &pal, "Get a key", widgets::ButtonKind::Secondary).clicked() {
+                        let _ = crate::providers::open_link("https://steamcommunity.com/dev/apikey");
+                    }
+                },
+            );
+            divider(ui, &pal);
+            let detected = crate::providers::steam::steam_dir().and_then(|d| crate::providers::steam::signed_in_account(&d));
+            let desc = match &detected {
+                Some(_) => "Leave empty to use the account signed in to Steam on this PC.".to_string(),
+                None => "Your SteamID64 (17 digits). Needed because no Steam sign-in was found on this PC.".to_string(),
+            };
+            row(ui, &pal, "Steam account", &desc, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(250.0, 36.0), Sense::hover());
+                let id = Id::unique("steam-id");
+                let mut sid = self.settings.steam_id.clone();
+                let hint = if detected.is_some() { "Signed-in account" } else { "7656119…" };
+                let r = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| super::text_field(ui, &pal, rect, id, &mut sid, hint, None, reduced))
+                    .inner;
+                if r.changed() {
+                    self.settings.steam_id = sid.trim().to_string();
+                    self.settings_changed(false);
+                }
+                if r.lost_focus() {
+                    self.start_scan(now);
+                }
+            });
         });
     }
 

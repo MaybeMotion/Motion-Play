@@ -6,6 +6,7 @@
 //! * `shot <file.png>`  – saves what egui drew (works even off-screen)
 //! * `page library` / `page settings`
 //! * `add` / `edit <n>` / `remove <n>` – open the dialogs (n = card position)
+//! * `uninstalled <n>` – shows that card as not installed (memory only)
 //! * `select <n>`, `search <text>`, `sort name|played|added`, `theme <id>`
 //! * `close` – closes any dialog
 //! * `wait [seconds]` – lets animations finish (default 0.6 s)
@@ -85,6 +86,14 @@ impl PlayApp {
                 }
             }
             "select" => self.selected = nth(self),
+            // Shows a game as owned-but-not-installed (in memory only, nothing is saved).
+            "uninstalled" => {
+                if let Some(id) = nth(self) {
+                    if let Some(g) = self.games.iter_mut().find(|g| g.id == id) {
+                        g.installed = false;
+                    }
+                }
+            }
             "search" => self.search = arg.to_string(),
             "sort" => {
                 self.settings.sort = match arg {

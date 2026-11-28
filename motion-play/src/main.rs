@@ -9,8 +9,12 @@ mod db;
 mod filedialog;
 mod game;
 mod launch;
+mod net;
 mod paths;
 mod providers;
+mod registry;
+mod scan;
+mod secrets;
 mod settings;
 mod shellicon;
 mod testhook;
@@ -45,6 +49,10 @@ fn main() -> eframe::Result {
         .with_drag_and_drop(true);
     if test_offscreen() {
         viewport = viewport.with_position([-3000.0, 40.0]);
+        // MOTIONPLAY_TEST_HEIGHT: a tall test window shows a whole page without scrolling.
+        if let Some(h) = std::env::var("MOTIONPLAY_TEST_HEIGHT").ok().and_then(|h| h.parse::<f32>().ok()) {
+            viewport = viewport.with_inner_size([1280.0, h]);
+        }
     }
     let options = eframe::NativeOptions {
         viewport,

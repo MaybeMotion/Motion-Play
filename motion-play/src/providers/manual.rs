@@ -50,6 +50,12 @@ impl LibraryProvider for Manual {
     fn launch(&self, game: &Game) -> Result<LaunchPlan, String> {
         plan(&ManualLaunch::from_game(game))
     }
+
+    fn icon_file(&self, game: &Game) -> Option<PathBuf> {
+        let l = ManualLaunch::from_game(game);
+        let t = l.target.trim().trim_matches('"');
+        (!t.is_empty() && !is_link(t)).then(|| PathBuf::from(t))
+    }
 }
 
 /// Turns what the user typed into a launch plan, checking the file still exists.

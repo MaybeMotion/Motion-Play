@@ -55,6 +55,24 @@ pub fn start(ctx: &egui::Context, tx: Sender<LaunchEvent>, game_id: i64, plan: L
     });
 }
 
+/// Opens a link (a store's install/uninstall link, a web page) without
+/// following what it starts. Runs on its own thread with COM set up; store
+/// links return straight away, so waiting for the answer is fine.
+pub fn open_detached(target: &str) -> Result<(), String> {
+    let target = target.to_string();
+    std::thread::spawn(move || {
+        shell_execute(&target, "", None).map(|w| {
+            if let Some(Waiter::Handle(h)) = w {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(h as *mut _));
+                }
+            }
+        })
+    })
+    .join()
+    .unwrap_or_else(|_| Err("Couldn't open the link.".to_string()))
+}
+
 /// Something to wait on until the game closes.
 enum Waiter {
     Child(std::process::Child),

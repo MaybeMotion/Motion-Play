@@ -26,21 +26,31 @@ impl PlayApp {
     pub fn library_page(&mut self, ui: &mut Ui, now: f64) {
         let pal = self.pal.clone();
         let shown = self.visible_games();
-        let total = self.games.iter().filter(|g| !g.hidden).count();
+        let listed: Vec<&Game> = self.games.iter().filter(|g| !g.hidden).collect();
+        let total = listed.len();
+        let installed = listed.iter().filter(|g| g.installed).count();
+        let stores: Vec<String> = listed.iter().map(|g| g.provider.clone()).collect();
 
         // ---- header: title on the left, search on the right
         let width = ui.available_width();
         let (header, _) = ui.allocate_exact_size(vec2(width, 62.0), Sense::hover());
         ui.painter().text(header.left_top(), Align2::LEFT_TOP, "Library", semibold(28.0), pal.text);
-        let subtitle = match total {
+        let mut subtitle = match total {
             0 => "Add your games to get started".to_string(),
             1 => "1 game".to_string(),
-            n => format!("{n} games"),
+            n if installed == n => format!("{n} games"),
+            n => format!("{n} games · {installed} installed"),
         };
-        ui.painter().text(header.left_top() + vec2(0.0, 40.0), Align2::LEFT_TOP, subtitle, regular(13.5), pal.muted);
+        if self.is_scanning() {
+            subtitle = if total == 0 { "Looking for your games…".to_string() } else { format!("{subtitle} · checking your stores…") };
+        }
+        let sub_pos = header.left_top() + vec2(0.0, 40.0);
+        ui.painter().text(sub_pos, Align2::LEFT_TOP, &subtitle, regular(13.5), pal.muted);
 
         if total == 0 {
-            self.empty_state(ui, now);
+            if !(self.is_scanning() && !self.scanned_once) {
+                self.empty_state(ui, now);
+            }
             return;
         }
 
@@ -49,13 +59,18 @@ impl PlayApp {
         self.search_field(ui, search_rect, &shown, now);
         ui.add_space(18.0);
 
-        self.sort_chips(ui);
+        self.filter_row(ui, &stores);
         ui.add_space(22.0);
 
         if shown.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(format!("No games match “{}”.", self.search.trim())).font(semibold(16.0)).color(pal.muted));
+                let text = if self.search.trim().is_empty() {
+                    "No games here with these filters.".to_string()
+                } else {
+                    format!("No games match “{}”.", self.search.trim())
+                };
+                ui.label(RichText::new(text).font(semibold(16.0)).color(pal.muted));
             });
             return;
         }
@@ -121,42 +136,106 @@ impl PlayApp {
         }
     }
 
-    /// Sorting choices, with a highlight that slides to the chosen one.
-    fn sort_chips(&mut self, ui: &mut Ui) {
+    /// Filters on the left (stores, installed only), sorting on the right.
+    /// `providers`: the store of every listed game (stores with no games get no chip).
+    fn filter_row(&mut self, ui: &mut Ui, providers: &[String]) {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+
+        // Stores: "All" plus each store that has games, in the usual order.
+        let mut stores: Vec<(&'static str, &'static str)> = Vec::new();
+        for p in crate::providers::all() {
+            if providers.iter().any(|x| x == p.id()) {
+                let label = if p.id() == crate::providers::manual::ID { "Added by you" } else { p.display_name() };
+                stores.push((p.id(), label));
+            }
+        }
+        if self.settings.store_filter.as_ref().is_some_and(|f| !stores.iter().any(|(id, _)| id == f)) {
+            self.settings.store_filter = None;
+        }
+        let mut x = row.left();
+        if stores.len() > 1 {
+            let labels: Vec<String> = std::iter::once("All".to_string()).chain(stores.iter().map(|(_, l)| l.to_string())).collect();
+            let selected = match &self.settings.store_filter {
+                None => 0,
+                Some(f) => stores.iter().position(|(id, _)| id == f).map_or(0, |i| i + 1),
+            };
+            let (clicked, w) = self.chips(ui, "stores", pos2(x, row.top()), &labels, Some(selected));
+            if let Some(i) = clicked {
+                self.settings.store_filter = if i == 0 { None } else { Some(stores[i - 1].0.to_string()) };
+                self.settings.save();
+            }
+            x += w + 18.0;
+        }
+        // "Installed only" only matters when some games aren't installed.
+        if self.games.iter().any(|g| !g.installed && !g.hidden) || self.settings.installed_only {
+            let on = self.settings.installed_only;
+            let (clicked, _) = self.chips(ui, "installed", pos2(x, row.top()), &["Installed only".to_string()], on.then_some(0));
+            if clicked.is_some() {
+                self.settings.installed_only = !on;
+                self.settings.save();
+            }
+        }
+
+        // Sorting, right-aligned.
+        let labels: Vec<String> = SORTS.iter().map(|(l, _)| l.to_string()).collect();
+        let w = self.chips_width(ui, &labels);
+        let selected = SORTS.iter().position(|(_, s)| *s == self.settings.sort).unwrap_or(0);
+        let (clicked, _) = self.chips(ui, "sort", pos2(row.right() - w, row.top()), &labels, Some(selected));
+        if let Some(i) = clicked {
+            self.settings.sort = SORTS[i].1;
+            self.settings.save();
+        }
+    }
+
+    fn chips_width(&self, ui: &Ui, labels: &[String]) -> f32 {
+        let font = semibold(13.0);
+        labels
+            .iter()
+            .map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.clone(), font.clone(), Color32::WHITE).size().x) + 30.0)
+            .sum::<f32>()
+            + 8.0 * (labels.len() as f32 - 1.0).max(0.0)
+    }
+
+    /// A row of pill chips at `origin`, with an accent highlight that slides
+    /// to the chosen one (and fades away when none is chosen). Returns the
+    /// clicked chip and the row's width.
+    fn chips(&mut self, ui: &mut Ui, id: &str, origin: egui::Pos2, labels: &[String], selected: Option<usize>) -> (Option<usize>, f32) {
         let pal = self.pal.clone();
         let font = semibold(13.0);
-        let widths: Vec<f32> = SORTS
-            .iter()
-            .map(|(l, _)| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x) + 30.0)
-            .collect();
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
         let mut rects = Vec::new();
-        let mut x = row.left();
-        for w in &widths {
-            rects.push(Rect::from_min_size(pos2(x, row.top()), vec2(*w, 34.0)));
+        let mut x = origin.x;
+        for l in labels {
+            let w = ui.fonts_mut(|f| f.layout_no_wrap(l.clone(), font.clone(), Color32::WHITE).size().x) + 30.0;
+            rects.push(Rect::from_min_size(pos2(x, origin.y), vec2(w, 34.0)));
             x += w + 8.0;
         }
-        let selected = SORTS.iter().position(|(_, s)| *s == self.settings.sort).unwrap_or(0);
         let secs = if self.reduced { 0.0 } else { 0.24 };
-        let hl_x = ui.ctx().animate_value_with_time(Id::unique("sort-x"), rects[selected].left(), secs);
-        let hl_w = ui.ctx().animate_value_with_time(Id::unique("sort-w"), rects[selected].width(), secs);
-        let hl = Rect::from_min_size(pos2(hl_x, row.top()), vec2(hl_w, 34.0));
+        let target = rects[selected.unwrap_or(0).min(rects.len() - 1)];
+        let hl_x = ui.ctx().animate_value_with_time(Id::unique(("chips-x", id)), target.left(), secs);
+        let hl_w = ui.ctx().animate_value_with_time(Id::unique(("chips-w", id)), target.width(), secs);
+        let shown = ui.ctx().animate_bool_with_time(Id::unique(("chips-on", id)), selected.is_some(), if self.reduced { 0.0 } else { 0.2 });
+        let hl = Rect::from_min_size(pos2(hl_x, origin.y), vec2(hl_w, 34.0));
 
+        let mut clicked = None;
         for (i, rect) in rects.iter().enumerate() {
-            let r = ui.interact(*rect, Id::unique(("sort", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            if r.clicked() && SORTS[i].1 != self.settings.sort {
-                self.settings.sort = SORTS[i].1;
-                self.settings.save();
+            let r = ui.interact(*rect, Id::unique(("chip", id, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.clicked() {
+                clicked = Some(i);
             }
             let h = ui.ctx().animate_bool_with_time(r.id, r.hovered(), 0.12);
             ui.painter().rect_filled(*rect, CornerRadius::same(17), pal.text.gamma_multiply(0.03 + 0.04 * h));
             ui.painter().rect_stroke(*rect, CornerRadius::same(17), Stroke::new(1.0, pal.border), StrokeKind::Inside);
         }
-        ui.painter().rect_filled(hl, CornerRadius::same(17), pal.accent);
-        for (i, rect) in rects.iter().enumerate() {
-            let cover = (1.0 - ((hl.center().x - rect.center().x) / rect.width()).abs()).clamp(0.0, 1.0);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, SORTS[i].0, font.clone(), mix(pal.muted, pal.on_accent, cover));
+        if shown > 0.0 {
+            ui.painter().rect_filled(hl, CornerRadius::same(17), pal.accent.gamma_multiply(shown));
         }
+        for (i, rect) in rects.iter().enumerate() {
+            let cover = (1.0 - ((hl.center().x - rect.center().x) / rect.width()).abs()).clamp(0.0, 1.0) * shown;
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, &labels[i], font.clone(), mix(pal.muted, pal.on_accent, cover));
+        }
+        // A click on the chosen chip changes nothing (except for on/off chips).
+        let clicked = clicked.filter(|i| selected != Some(*i) || labels.len() == 1);
+        (clicked, x - origin.x - 8.0)
     }
 
     fn game_card(&mut self, ui: &mut Ui, rect: Rect, cover_h: f32, index: usize, game: &Game, now: f64) {
@@ -202,6 +281,11 @@ impl PlayApp {
         );
         self.draw_cover(&p, &child, game, cover, radius, now);
 
+        // Not installed: the cover sinks back into the page (it brightens on hover).
+        if !game.installed {
+            let veil = mix(pal.background, Color32::BLACK, 0.2).gamma_multiply(0.55 * (1.0 - 0.6 * hover));
+            p.rect_filled(cover, corner, veil);
+        }
         // A soft darkening on hover so the Play button stands out.
         if hover > 0.0 {
             p.rect_filled(cover, corner, Color32::from_black_alpha((70.0 * hover) as u8));
@@ -216,7 +300,7 @@ impl PlayApp {
         // Where the game comes from, top-left.
         let store = pos2(cover.left() + 18.0, cover.top() + 18.0);
         p.circle_filled(store, 12.0, Color32::from_black_alpha(140));
-        glyph(&p, Glyph::Folder, store, 10.5, Color32::WHITE);
+        glyph(&p, super::store_glyph(&game.provider), store, 10.5, Color32::WHITE);
         child.interact(Rect::from_center_size(store, vec2(24.0, 24.0)), id.with("store"), Sense::hover())
             .on_hover_text(crate::providers::find(&game.provider).display_name());
 
@@ -239,8 +323,9 @@ impl PlayApp {
             let ph = child.ctx().animate_bool_with_time(pr.id, pr.hovered(), 0.12);
             super::glow(&p, Rect::from_center_size(c, vec2(r * 2.0, r * 2.0)), r, pal.accent.gamma_multiply(0.55 * hover), 24.0);
             p.circle_filled(c, r * (1.0 + 0.06 * ph), mix(pal.accent, Color32::WHITE, 0.12 * ph).gamma_multiply(hover));
-            glyph(&p, Glyph::Play, c, 15.0 * (0.7 + 0.3 * pop), pal.on_accent.gamma_multiply(hover));
-            play_clicked = pr.clicked();
+            let (g, size, tip) = if game.installed { (Glyph::Play, 15.0, "Play") } else { (Glyph::Download, 16.0, "Install") };
+            glyph(&p, g, c, size * (0.7 + 0.3 * pop), pal.on_accent.gamma_multiply(hover));
+            play_clicked = pr.on_hover_text(tip).clicked();
         }
 
         // Caption: name and when it was last played.
@@ -248,9 +333,10 @@ impl PlayApp {
         let name_y = cover_rect.bottom() + 12.0;
         let name = wrapped(&child, &game.name, semibold(13.5), pal.text, rect.width() - 4.0, 1);
         p.galley(pos2(x, name_y), name, pal.text);
-        let detail = match game.last_played {
-            Some(t) => format!("Played {}", ago(t, crate::paths::now_secs()).to_lowercase()),
-            None => "Not played yet".to_string(),
+        let detail = match (game.installed, game.last_played) {
+            (false, _) => "Not installed".to_string(),
+            (true, Some(t)) => format!("Played {}", ago(t, crate::paths::now_secs()).to_lowercase()),
+            (true, None) => "Not played yet".to_string(),
         };
         let detail = if detail.starts_with("Played just") { "Played just now".to_string() } else { detail };
         p.text(pos2(x, name_y + 21.0), Align2::LEFT_TOP, detail, regular(12.0), pal.faint);
@@ -263,31 +349,45 @@ impl PlayApp {
             self.selected = Some(game.id);
         }
         let gid = game.id;
+        let provider = crate::providers::find(&game.provider);
+        let caps = provider.capabilities();
+        let store_name = provider.display_name();
+        let manual = game.provider == crate::providers::manual::ID;
+        let has_folder = Self::icon_file(game).is_some() || game.install_dir.is_some();
         let mut action: Option<CardAction> = None;
         resp.context_menu(|ui| {
-            ui.set_min_width(190.0);
-            if ui.button("Play").clicked() {
-                action = Some(CardAction::Play);
-                ui.close();
+            ui.set_min_width(200.0);
+            let mut item = |ui: &mut Ui, label: &str, a: CardAction| {
+                if ui.button(label).clicked() {
+                    action = Some(a);
+                    ui.close();
+                }
+            };
+            item(ui, if game.installed { "Play" } else { "Install" }, CardAction::Play);
+            item(ui, "Edit…", CardAction::Edit);
+            if game.installed && has_folder {
+                item(ui, "Open file location", CardAction::Locate);
             }
-            if ui.button("Edit…").clicked() {
-                action = Some(CardAction::Edit);
-                ui.close();
-            }
-            if Self::icon_file(game).is_some() && ui.button("Open file location").clicked() {
-                action = Some(CardAction::Locate);
-                ui.close();
+            if caps.store_page {
+                item(ui, &format!("Open in {store_name}"), CardAction::StorePage);
             }
             ui.separator();
-            if ui.button("Remove from library").clicked() {
-                action = Some(CardAction::Remove);
-                ui.close();
+            if game.installed && caps.uninstall {
+                item(ui, &format!("Uninstall with {store_name}…"), CardAction::Uninstall);
+            }
+            item(ui, "Hide", CardAction::Hide);
+            // Store games come back on the next scan, so they're hidden instead.
+            if manual {
+                item(ui, "Remove from library", CardAction::Remove);
             }
         });
         match action {
             Some(CardAction::Play) => self.play(gid, now),
             Some(CardAction::Edit) => self.open_editor_for(gid, now),
             Some(CardAction::Locate) => self.open_location(gid, now),
+            Some(CardAction::StorePage) => self.open_store_page(gid, now),
+            Some(CardAction::Uninstall) => self.uninstall(gid, now),
+            Some(CardAction::Hide) => self.set_hidden(gid, true, now),
             Some(CardAction::Remove) => self.ask_remove(gid, now),
             None => {}
         }
@@ -377,7 +477,7 @@ impl PlayApp {
         p.text(
             c + vec2(0.0, 138.0),
             Align2::CENTER_CENTER,
-            "Steam, Epic and the other stores are found automatically in the next update.",
+            "Installed Steam and Epic games appear here by themselves.",
             regular(12.5),
             pal.faint,
         );
@@ -454,5 +554,8 @@ enum CardAction {
     Play,
     Edit,
     Locate,
+    StorePage,
+    Uninstall,
+    Hide,
     Remove,
 }
