@@ -19,6 +19,8 @@ pub enum Pick {
     Image,
     /// A start-in folder.
     Folder,
+    /// A folder that holds games (Settings › Game folders).
+    GameFolder,
 }
 
 pub fn open(owner_hwnd: isize, pick: Pick) -> Receiver<Option<PathBuf>> {
@@ -62,6 +64,10 @@ fn run(owner: isize, pick: Pick) -> Option<PathBuf> {
             Pick::Folder => {
                 dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
                 dialog.SetTitle(w!("Choose the folder the game starts in")).ok()?;
+            }
+            Pick::GameFolder => {
+                dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+                dialog.SetTitle(w!("Choose a folder of games (each game in a folder of its own)")).ok()?;
             }
         }
         let owner = (owner != 0).then(|| HWND(owner as *mut _));

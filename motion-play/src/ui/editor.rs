@@ -282,7 +282,7 @@ impl PlayApp {
                             ed.art.insert(kind, CoverChoice::New(path));
                             ed.picked_url.remove(&kind);
                         }
-                        Pick::Folder => ed.cwd = path.display().to_string(),
+                        Pick::Folder | Pick::GameFolder => ed.cwd = path.display().to_string(),
                     }
                 }
             } else {

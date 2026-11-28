@@ -6,10 +6,17 @@
 //! of files or call web APIs) and must never panic on a missing or moved
 //! install: they report it through [`Availability`] or an `Err` instead.
 
+pub mod battlenet;
+pub mod ea;
 pub mod epic;
+pub mod folders;
+pub mod gog;
 pub mod manual;
+pub mod riot;
 pub mod steam;
+pub mod ubisoft;
 pub mod vdf;
+pub mod xbox;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -50,6 +57,8 @@ pub struct ScanCtx {
     pub steam_api_key: String,
     /// Steam account (SteamID64); empty = the account last signed in to Steam here.
     pub steam_id: String,
+    /// Folders of games to look through (Settings › Stores › Game folders).
+    pub game_folders: Vec<PathBuf>,
 }
 
 /// A game a provider found.
@@ -138,7 +147,18 @@ pub trait LibraryProvider: Send + Sync {
 
 /// Every provider MotionPlay knows about.
 pub fn all() -> Vec<Box<dyn LibraryProvider>> {
-    vec![Box::new(steam::Steam), Box::new(epic::Epic), Box::new(manual::Manual)]
+    vec![
+        Box::new(steam::Steam),
+        Box::new(epic::Epic),
+        Box::new(gog::Gog),
+        Box::new(xbox::Xbox),
+        Box::new(ea::Ea),
+        Box::new(ubisoft::Ubisoft),
+        Box::new(battlenet::BattleNet),
+        Box::new(riot::Riot),
+        Box::new(folders::Folders),
+        Box::new(manual::Manual),
+    ]
 }
 
 /// The provider for a stored game (falls back to manual, which can launch anything).

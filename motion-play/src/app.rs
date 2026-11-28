@@ -97,6 +97,10 @@ pub struct PlayApp {
     was_focused: bool,
     /// Looks up details and artwork in the background.
     pub fetcher: crate::metadata::Fetcher,
+    /// Settings' "Add a game folder" dialog, while open.
+    pub folder_pick: Option<Receiver<Option<PathBuf>>>,
+    /// Scan again once the running scan finishes (its settings changed meanwhile).
+    pub rescan_after: bool,
 }
 
 /// Look again for details or artwork that weren't found, after this long.
@@ -190,6 +194,8 @@ impl PlayApp {
             store_status: Vec::new(),
             was_focused: true,
             fetcher: crate::metadata::Fetcher::new(&ctx, crate::metadata::Keys::default()),
+            folder_pick: None,
+            rescan_after: false,
         };
         app.fetcher.set_keys(app.keys());
         if let Some(problem) = db_problem {
@@ -321,16 +327,57 @@ impl PlayApp {
         if self.scan_rx.is_some() || std::env::var_os("MOTIONPLAY_NO_SCAN").is_some() {
             return;
         }
+        providers::gog::USE_GALAXY.store(self.settings.gog_use_galaxy, std::sync::atomic::Ordering::Relaxed);
         let ctx = providers::ScanCtx {
             steam_api_key: self.settings.steam_api_key.clone(),
             steam_id: self.settings.steam_id.clone(),
+            game_folders: self.settings.game_folders.iter().map(PathBuf::from).collect(),
             ..Default::default()
         };
         self.last_scan = now;
         self.scan_rx = Some(crate::scan::spawn(&self.ctx, ctx));
     }
 
+    /// Adds a game folder chosen in Settings, and looks through it.
+    fn poll_folder_pick(&mut self, now: f64) {
+        let Some(rx) = &self.folder_pick else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        self.folder_pick = None;
+        let Some(dir) = result else { return };
+        let text = dir.display().to_string();
+        if self.settings.game_folders.iter().any(|f| f.eq_ignore_ascii_case(&text)) {
+            self.toast("That folder is already in the list.", now);
+            return;
+        }
+        let found = providers::folders::scan_folder(&dir).len();
+        self.settings.game_folders.push(text);
+        self.settings_changed(false);
+        self.toast(
+            match found {
+                0 => "No games found in that folder (each game should be in a folder of its own inside it).".to_string(),
+                1 => "Found 1 game in that folder.".to_string(),
+                n => format!("Found {n} games in that folder."),
+            },
+            now,
+        );
+        self.scan_soon(now);
+    }
+
+    /// Scans now, or (if a scan with old settings is running) right after it.
+    pub fn scan_soon(&mut self, now: f64) {
+        if self.scan_rx.is_some() {
+            self.rescan_after = true;
+        } else {
+            self.start_scan(now);
+        }
+    }
+
     fn poll_scan(&mut self, ctx: &egui::Context, now: f64) {
+        self.poll_folder_pick(now);
+        if self.rescan_after && self.scan_rx.is_none() {
+            self.rescan_after = false;
+            self.start_scan(now);
+        }
         // Coming back to the window: look again (you may have installed something).
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused && now - self.last_scan > RESCAN_ON_FOCUS_SECS {
@@ -354,6 +401,19 @@ impl PlayApp {
                 owned: 0,
                 problem: r.owned_problem.clone(),
             };
+            // A game you added yourself isn't added again from a game folder.
+            let mut r = r;
+            if r.provider == providers::folders::ID {
+                let mine: Vec<String> = self
+                    .games
+                    .iter()
+                    .filter(|g| g.provider == providers::manual::ID)
+                    .map(|g| ManualLaunch::from_game(g).target.trim().trim_matches('"').to_lowercase())
+                    .collect();
+                if let Ok(list) = &mut r.games {
+                    list.retain(|g| !mine.contains(&g.provider_game_id));
+                }
+            }
             match &r.games {
                 Ok(games) => {
                     status.installed = games.iter().filter(|g| g.installed).count();

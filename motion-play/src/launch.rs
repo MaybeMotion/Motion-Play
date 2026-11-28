@@ -73,6 +73,19 @@ pub fn open_detached(target: &str) -> Result<(), String> {
     .unwrap_or_else(|_| Err("Couldn't open the link.".to_string()))
 }
 
+/// Starts a program with arguments and doesn't follow it (e.g. a store's uninstaller).
+pub fn run_detached(path: &Path, args: &str) -> Result<(), String> {
+    let mut cmd = Command::new(path);
+    if !args.is_empty() {
+        cmd.raw_arg(args);
+    }
+    if let Some(dir) = path.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.spawn().map(|_| ()).map_err(|e| format!("Couldn't start {}: {e}", file_name(path)))
+}
+
 /// Something to wait on until the game closes.
 enum Waiter {
     Child(std::process::Child),

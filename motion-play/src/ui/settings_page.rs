@@ -168,7 +168,7 @@ impl PlayApp {
                     self.start_scan(now);
                 }
             });
-            for s in &statuses {
+            for s in statuses.iter().filter(|s| s.name != "Game folders") {
                 divider(ui, &pal);
                 let (text, ok) = match (&s.availability, &s.problem) {
                     (Availability::NotInstalled, _) => (format!("{} isn't installed on this PC.", s.name), true),
@@ -201,6 +201,58 @@ impl PlayApp {
                 });
             }
         });
+
+        // ---- game folders
+        ui.add_space(12.0);
+        let folders = self.settings.game_folders.clone();
+        let folder_status = statuses.iter().find(|s| s.name == "Game folders").cloned();
+        card(ui, &pal, |ui| {
+            let desc = match (&folder_status, folders.is_empty()) {
+                (_, true) => "Folders that hold games, one folder per game (e.g. D:\\Games). Great for games from outside the stores.".to_string(),
+                (Some(s), false) if s.problem.is_some() => s.problem.clone().unwrap_or_default(),
+                (Some(s), false) => format!("{} game{} found in these folders.", s.installed, if s.installed == 1 { "" } else { "s" }),
+                (None, false) => "Looking through these folders…".to_string(),
+            };
+            row(ui, &pal, "Game folders", &desc, |ui| {
+                let busy = self.folder_pick.is_some();
+                if widgets::button(ui, &pal, if busy { "Choosing…" } else { "Add a folder…" }, widgets::ButtonKind::Secondary).clicked() && !busy {
+                    self.folder_pick = Some(crate::filedialog::open(self.hwnd(), crate::filedialog::Pick::GameFolder));
+                }
+            });
+            let mut remove = None;
+            for (i, f) in folders.iter().enumerate() {
+                divider(ui, &pal);
+                row(ui, &pal, f, "", |ui| {
+                    if widgets::button(ui, &pal, "Remove", widgets::ButtonKind::Secondary).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.settings.game_folders.remove(i);
+                self.settings_changed(false);
+                self.scan_soon(now);
+            }
+        });
+
+        // ---- GOG Galaxy
+        if crate::providers::gog::galaxy_exe().is_some() {
+            ui.add_space(12.0);
+            card(ui, &pal, |ui| {
+                row(
+                    ui,
+                    &pal,
+                    "Start GOG games through GOG Galaxy",
+                    "Keeps Galaxy's cloud saves and achievements working. Off starts them straight from their own files.",
+                    |ui| {
+                        if toggle(ui, &pal, &mut self.settings.gog_use_galaxy, reduced).changed() {
+                            crate::providers::gog::USE_GALAXY.store(self.settings.gog_use_galaxy, std::sync::atomic::Ordering::Relaxed);
+                            self.settings_changed(false);
+                        }
+                    },
+                );
+            });
+        }
 
         ui.add_space(12.0);
         card(ui, &pal, |ui| {

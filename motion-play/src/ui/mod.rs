@@ -78,13 +78,26 @@ pub enum Glyph {
     /// Store marks: simple drawings, not the stores' real logos.
     Steam,
     Epic,
+    Xbox,
+    /// A few letters, for stores marked by their initials (GOG, EA, ...).
+    Letters(&'static str),
+    /// Stacked folders: games found in your game folders.
+    Folders,
 }
 
 /// The mark drawn on a card for a game's store.
 pub fn store_glyph(provider: &str) -> Glyph {
+    use crate::providers as p;
     match provider {
-        crate::providers::steam::ID => Glyph::Steam,
-        crate::providers::epic::ID => Glyph::Epic,
+        p::steam::ID => Glyph::Steam,
+        p::epic::ID => Glyph::Epic,
+        p::xbox::ID => Glyph::Xbox,
+        p::gog::ID => Glyph::Letters("G"),
+        p::ea::ID => Glyph::Letters("EA"),
+        p::ubisoft::ID => Glyph::Letters("U"),
+        p::battlenet::ID => Glyph::Letters("B"),
+        p::riot::ID => Glyph::Letters("R"),
+        p::folders::ID => Glyph::Folders,
         _ => Glyph::Folder,
     }
 }
@@ -153,6 +166,22 @@ pub fn glyph(p: &Painter, g: Glyph, c: Pos2, s: f32, color: Color32) {
             p.line_segment([at(-2.2, -3.8), at(2.4, -3.8)], st);
             p.line_segment([at(-2.2, -0.6), at(1.8, -0.6)], st);
             p.line_segment([at(-2.2, 2.6), at(2.4, 2.6)], st);
+        }
+        Glyph::Xbox => {
+            // A ring with two crossing curves.
+            p.circle_stroke(c, 6.8 * k, st);
+            p.add(egui::Shape::line(vec![at(-4.2, -4.6), at(-1.0, -0.6), at(0.0, 0.6), at(3.6, 5.0)], st));
+            p.add(egui::Shape::line(vec![at(4.2, -4.6), at(1.0, -0.6), at(0.0, 0.6), at(-3.6, 5.0)], st));
+        }
+        Glyph::Letters(text) => {
+            let size = if text.len() > 1 { 8.6 } else { 10.5 } * k;
+            p.text(c + vec2(0.0, 0.3 * k), Align2::CENTER_CENTER, text, semibold(size), color);
+        }
+        Glyph::Folders => {
+            let back = vec![at(-4.5, -6.5), at(-1.0, -6.5), at(0.2, -5.2), at(7.0, -5.2), at(7.0, 2.5)];
+            p.add(egui::Shape::line(back, st));
+            let front = vec![at(-6.5, -3.5), at(-2.5, -3.5), at(-1.2, -2.0), at(5.0, -2.0), at(5.0, 5.5), at(-6.5, 5.5)];
+            p.add(egui::Shape::closed_line(front, st));
         }
         Glyph::Image => {
             let r = Rect::from_center_size(c, vec2(14.0 * k, 11.0 * k));

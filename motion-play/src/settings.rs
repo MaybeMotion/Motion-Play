@@ -85,6 +85,10 @@ pub struct Settings {
     pub steam_api_key: String,
     /// SteamID64 to list owned games for; empty = the account signed in to Steam here.
     pub steam_id: String,
+    /// Folders of games (each folder inside one is a game), for games that aren't in a store.
+    pub game_folders: Vec<String>,
+    /// Start GOG games through GOG Galaxy (cloud saves, achievements) when it's installed.
+    pub gog_use_galaxy: bool,
     /// Look up artwork and details online by themselves (results are cached, so this works offline afterwards).
     pub auto_fetch: bool,
     /// Your own SteamGridDB API key (covers, banners, logos and icons for any game). Stored encrypted.
@@ -112,6 +116,8 @@ impl Default for Settings {
             minimise_on_launch: true,
             steam_api_key: String::new(),
             steam_id: String::new(),
+            game_folders: Vec::new(),
+            gog_use_galaxy: true,
             auto_fetch: true,
             steamgriddb_key: String::new(),
             igdb_client_id: String::new(),
