@@ -157,6 +157,13 @@ mod tests {
             added_at: 0,
             last_played: None,
             cover: None,
+            hero: None,
+            logo: None,
+            icon: None,
+            details: Default::default(),
+            overrides: Default::default(),
+            meta_fetched_at: None,
+            art_checked_at: None,
         }
     }
 

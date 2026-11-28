@@ -95,7 +95,12 @@ pub struct PlayApp {
     pub store_status: Vec<StoreStatus>,
     /// Whether the window had focus last frame (a rescan runs when you come back).
     was_focused: bool,
+    /// Looks up details and artwork in the background.
+    pub fetcher: crate::metadata::Fetcher,
 }
+
+/// Look again for details or artwork that weren't found, after this long.
+const RETRY_LOOKUP_SECS: i64 = 14 * 86_400;
 
 /// One store's state, for Settings.
 #[derive(Clone, Debug)]
@@ -184,14 +189,125 @@ impl PlayApp {
             scanned_once: false,
             store_status: Vec::new(),
             was_focused: true,
+            fetcher: crate::metadata::Fetcher::new(&ctx, crate::metadata::Keys::default()),
         };
+        app.fetcher.set_keys(app.keys());
         if let Some(problem) = db_problem {
             app.toast(problem, 0.0);
         }
         app.test_seed();
         app.apply_theme(&ctx);
         app.start_scan(0.0);
+        app.queue_missing();
         app
+    }
+
+    // ------------------------------------------------------------ details + artwork
+
+    pub fn keys(&self) -> crate::metadata::Keys {
+        crate::metadata::Keys {
+            steamgriddb: self.settings.steamgriddb_key.clone(),
+            igdb_id: self.settings.igdb_client_id.clone(),
+            igdb_secret: self.settings.igdb_client_secret.clone(),
+        }
+    }
+
+    /// Keys changed in Settings: hand them to the workers and look again.
+    pub fn keys_changed(&mut self) {
+        self.fetcher.set_keys(self.keys());
+        self.db.reset_fetch_times();
+        self.reload_games();
+        self.queue_missing();
+    }
+
+    /// Looks everything up again (your own edits and artwork stay).
+    pub fn refresh_all(&mut self, now: f64) {
+        self.db.reset_fetch_times();
+        self.reload_games();
+        let before = self.fetcher.pending();
+        self.queue_missing_with(true);
+        let n = self.fetcher.pending() - before;
+        self.toast(format!("Looking up details and artwork for {n} game{}…", if n == 1 { "" } else { "s" }), now);
+    }
+
+    pub fn game_ref(game: &Game) -> crate::metadata::GameRef {
+        crate::metadata::GameRef {
+            id: game.id,
+            provider: game.provider.clone(),
+            provider_game_id: game.provider_game_id.clone(),
+            name: game.name.clone(),
+        }
+    }
+
+    /// Queues lookups for games missing details or artwork.
+    pub fn queue_missing(&mut self) {
+        self.queue_missing_with(false);
+    }
+
+    fn queue_missing_with(&mut self, everything: bool) {
+        if !(self.settings.auto_fetch || everything) || std::env::var_os("MOTIONPLAY_NO_FETCH").is_some() {
+            return;
+        }
+        let now = crate::paths::now_secs();
+        let sgdb = self.fetcher.has_sgdb_key();
+        let mut jobs = Vec::new();
+        for g in &self.games {
+            let meta = match g.meta_fetched_at {
+                None | Some(0) => true,
+                // Looked before and found nothing: try again now and then.
+                Some(t) => g.details.description.is_empty() && g.details.developer.is_empty() && now - t > RETRY_LOOKUP_SECS,
+            };
+            let art_due = g.art_checked_at.is_none_or(|t| now - t > RETRY_LOOKUP_SECS);
+            let art: Vec<crate::game::ArtKind> = if art_due {
+                crate::game::ArtKind::ALL
+                    .into_iter()
+                    .filter(|k| *k != crate::game::ArtKind::Icon || sgdb)
+                    .filter(|k| !g.art(*k).is_some_and(|f| crate::paths::resolve(f).is_file()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            jobs.push((Self::game_ref(g), meta, art));
+        }
+        for (g, meta, art) in jobs {
+            self.fetcher.fill(g, meta, art);
+        }
+    }
+
+    fn poll_fetcher(&mut self) {
+        let results = self.fetcher.poll();
+        if results.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for done in results {
+            match done {
+                crate::metadata::Done::Filled { game_id, meta, art, art_checked } => {
+                    match meta {
+                        crate::metadata::MetaResult::Found(f) => {
+                            let _ = self.db.save_metadata(game_id, &f);
+                        }
+                        crate::metadata::MetaResult::NotFound => self.db.mark_no_metadata(game_id),
+                        crate::metadata::MetaResult::Skipped | crate::metadata::MetaResult::Failed => {}
+                    }
+                    for (kind, path, source) in art {
+                        let _ = self.db.set_found_art(game_id, kind, &crate::paths::to_stored(&path), source);
+                    }
+                    if art_checked {
+                        self.db.mark_art_checked(game_id);
+                    }
+                    changed = true;
+                }
+                other => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.take_fetch_result(other);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.reload_games();
+        }
     }
 
     // ------------------------------------------------------------ store scans
@@ -258,6 +374,7 @@ impl PlayApp {
             self.store_status.push(status);
         }
         self.reload_games();
+        self.queue_missing();
         if let Some(p) = problems.first() {
             self.toast(p.clone(), now);
         } else if added > 0 {
@@ -539,7 +656,8 @@ impl PlayApp {
 
     pub fn open_editor_for(&mut self, id: i64, now: f64) {
         if let Some(game) = self.game(id).cloned() {
-            self.editor = Some(Editor::edit(&game, now));
+            let fetched = self.db.fetched_details(id);
+            self.editor = Some(Editor::edit(&game, fetched, now));
         }
     }
 
@@ -566,34 +684,54 @@ impl PlayApp {
                 game.id
             }
         };
-        match &ed.cover {
-            ui::editor::CoverChoice::Keep => {}
-            ui::editor::CoverChoice::Remove => self.replace_cover(id, None)?,
-            ui::editor::CoverChoice::New(path) => self.replace_cover(id, Some(path))?,
+        for (kind, choice) in &ed.art {
+            match choice {
+                ui::editor::CoverChoice::Keep => {}
+                ui::editor::CoverChoice::Remove => self.replace_art(id, *kind, None)?,
+                ui::editor::CoverChoice::New(path) => self.replace_art(id, *kind, Some(path))?,
+            }
         }
+        // Detail edits: a box left empty, or matching what was found, follows the fetched value.
+        let edits: Vec<(&str, Option<String>)> = ed
+            .detail_edits()
+            .into_iter()
+            .map(|(field, typed, fetched)| {
+                let typed = typed.trim().to_string();
+                let same = if field == "genres" {
+                    crate::game::split_genres(&typed) == crate::game::split_genres(&fetched)
+                } else {
+                    typed == fetched.trim()
+                };
+                (field, (!typed.is_empty() && !same).then_some(typed))
+            })
+            .collect();
+        self.db.set_overrides(id, &edits)?;
         self.reload_games();
+        if ed.game_id.is_none() {
+            self.queue_missing();
+        }
         Ok(())
     }
 
-    /// Copies a picture into MotionPlay's own folder as the game's cover (so it
-    /// keeps working if the original moves), or removes the cover.
-    fn replace_cover(&mut self, id: i64, source: Option<&Path>) -> Result<(), String> {
-        let old = self.game(id).and_then(|g| g.cover.clone()).map(|c| crate::paths::resolve(&c));
+    /// Copies a picture into MotionPlay's own folder as the game's artwork (so
+    /// it keeps working if the original moves), or removes that artwork.
+    pub fn replace_art(&mut self, id: i64, kind: crate::game::ArtKind, source: Option<&Path>) -> Result<(), String> {
+        let old = self.game(id).and_then(|g| g.art(kind).cloned()).map(|c| crate::paths::resolve(&c));
         match source {
             Some(src) => {
                 let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "png".into());
                 let dir = crate::paths::art_dir(id);
-                std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't save the cover: {e}"))?;
+                std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't save the picture: {e}"))?;
                 // A new name each time, so nothing shows a stale cached picture.
-                let dest = dir.join(format!("cover-{}.{ext}", crate::paths::now_secs()));
-                std::fs::copy(src, &dest).map_err(|e| format!("Couldn't copy the cover picture: {e}"))?;
-                self.db.set_cover(id, Some(&crate::paths::to_stored(&dest)))?;
+                let dest = dir.join(format!("{}-{}.{ext}", kind.key(), crate::paths::now_secs()));
+                std::fs::copy(src, &dest).map_err(|e| format!("Couldn't copy the picture: {e}"))?;
+                self.db.set_user_art(id, kind, Some(&crate::paths::to_stored(&dest)))?;
             }
-            None => self.db.set_cover(id, None)?,
+            None => self.db.set_user_art(id, kind, None)?,
         }
         if let Some(old) = old {
             self.art.forget(&old);
-            // Only ever delete covers MotionPlay made itself.
+            // Only ever delete pictures MotionPlay saved itself.
             if old.starts_with(crate::paths::art_dir(id)) {
                 let _ = std::fs::remove_file(&old);
             }
@@ -701,22 +839,23 @@ impl PlayApp {
     }
 
     /// Test copies only (MOTIONPLAY_TEST_OFFSCREEN): `MOTIONPLAY_TEST_ADD` adds
-    /// games at start-up, as `target` or `target>cover picture`, separated by `;`.
+    /// games at start-up, as `target`, `target>cover picture` and/or `…|Name`, separated by `;`.
     fn test_seed(&mut self) {
         if !crate::test_offscreen() || !self.games.is_empty() {
             return;
         }
         let Some(list) = std::env::var_os("MOTIONPLAY_TEST_ADD") else { return };
         for entry in list.to_string_lossy().split(';').filter(|e| !e.trim().is_empty()) {
+            let (entry, given_name) = entry.split_once('|').map_or((entry, None), |(e, n)| (e, Some(n.trim().to_string())));
             let (target, cover) = entry.split_once('>').map_or((entry, None), |(t, c)| (t, Some(c)));
             let launch = ManualLaunch { target: target.trim().to_string(), ..Default::default() };
-            let mut name = providers::manual::suggest_name(&launch.target);
+            let mut name = given_name.unwrap_or_else(|| providers::manual::suggest_name(&launch.target));
             if name.is_empty() {
                 name = launch.target.clone();
             }
             if let Ok(g) = self.db.upsert_game(&providers::manual::new_game(&name, &launch)) {
                 if let Some(c) = cover {
-                    let _ = self.replace_cover(g.id, Some(Path::new(c.trim())));
+                    let _ = self.replace_art(g.id, crate::game::ArtKind::Cover, Some(Path::new(c.trim())));
                 }
             }
         }
@@ -793,6 +932,7 @@ impl eframe::App for PlayApp {
         self.step_theme_fade(&ctx, now);
         self.poll_launches(&ctx, now);
         self.poll_scan(&ctx, now);
+        self.poll_fetcher();
         self.handle_drops(&ctx, now);
         self.handle_keys(&ctx, now);
         if self.library_since.is_none() {

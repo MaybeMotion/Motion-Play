@@ -8,6 +8,7 @@
 //! * `add` / `edit <n>` / `remove <n>` – open the dialogs (n = card position)
 //! * `uninstalled <n>` – shows that card as not installed (memory only)
 //! * `select <n>`, `search <text>`, `sort name|played|added`, `theme <id>`
+//! * `tab <0|1|2>` – switches the open editor's tab (`tab 2.1` = Artwork, Banner)
 //! * `close` – closes any dialog
 //! * `wait [seconds]` – lets animations finish (default 0.6 s)
 //!
@@ -86,6 +87,11 @@ impl PlayApp {
                 }
             }
             "select" => self.selected = nth(self),
+            "tab" => {
+                if let Some(ed) = &mut self.editor {
+                    ed.test_tab(arg.parse().unwrap_or(0.0));
+                }
+            }
             // Shows a game as owned-but-not-installed (in memory only, nothing is saved).
             "uninstalled" => {
                 if let Some(id) = nth(self) {

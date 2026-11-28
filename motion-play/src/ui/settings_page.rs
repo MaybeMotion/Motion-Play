@@ -122,6 +122,10 @@ impl PlayApp {
         group_label(ui, &pal, "Stores");
         self.stores_card(ui);
 
+        // ---- artwork & details
+        group_label(ui, &pal, "Artwork & details");
+        self.metadata_card(ui);
+
         // ---- about
         group_label(ui, &pal, "About");
         card(ui, &pal, |ui| {
@@ -248,6 +252,103 @@ impl PlayApp {
                     self.start_scan(now);
                 }
             });
+        });
+    }
+
+    /// Where artwork and details come from, your keys, and Refresh.
+    fn metadata_card(&mut self, ui: &mut Ui) {
+        let pal = self.pal.clone();
+        let reduced = self.reduced;
+        let now = ui.input(|i| i.time);
+        card(ui, &pal, |ui| {
+            row(
+                ui,
+                &pal,
+                "Find artwork and details automatically",
+                "Covers, banners, logos, descriptions, genres and release dates, saved on this PC so they show offline. Steam's store is used without any key.",
+                |ui| {
+                    if toggle(ui, &pal, &mut self.settings.auto_fetch, reduced).changed() {
+                        self.settings_changed(false);
+                        self.queue_missing();
+                    }
+                },
+            );
+            divider(ui, &pal);
+            let pending = self.fetcher.pending();
+            let desc = if pending > 0 {
+                format!("Working on it: {pending} game{} to go.", if pending == 1 { "" } else { "s" })
+            } else {
+                "Looks everything up again. Artwork and details you changed yourself are kept.".to_string()
+            };
+            row(ui, &pal, "Refresh artwork and details", &desc, |ui| {
+                if widgets::button(ui, &pal, "Refresh", widgets::ButtonKind::Secondary).clicked() {
+                    self.refresh_all(now);
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        card(ui, &pal, |ui| {
+            let mut changed = false;
+            row(
+                ui,
+                &pal,
+                "SteamGridDB key (optional)",
+                "Community-made covers, banners, logos and icons for any game, and the artwork picker. Free; stored encrypted.",
+                |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(250.0, 36.0), Sense::hover());
+                    let mut key = self.settings.steamgriddb_key.clone();
+                    let r = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            super::text_field(ui, &pal, rect, Id::unique("sgdb-key"), &mut key, "Paste your key", None, reduced)
+                        })
+                        .inner;
+                    if r.changed() {
+                        self.settings.steamgriddb_key = key.trim().to_string();
+                        self.settings_changed(false);
+                    }
+                    changed |= r.lost_focus();
+                    if widgets::button(ui, &pal, "Get a key", widgets::ButtonKind::Secondary).clicked() {
+                        let _ = crate::providers::open_link("https://www.steamgriddb.com/profile/preferences/api");
+                    }
+                },
+            );
+            divider(ui, &pal);
+            row(
+                ui,
+                &pal,
+                "IGDB app (optional)",
+                "Details for games that aren't on Steam. Create a free app at dev.twitch.tv and paste its Client ID and secret.",
+                |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(170.0, 36.0), Sense::hover());
+                    let mut secret = self.settings.igdb_client_secret.clone();
+                    let r = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            super::text_field(ui, &pal, rect, Id::unique("igdb-secret"), &mut secret, "Client secret", None, reduced)
+                        })
+                        .inner;
+                    if r.changed() {
+                        self.settings.igdb_client_secret = secret.trim().to_string();
+                        self.settings_changed(false);
+                    }
+                    changed |= r.lost_focus();
+                    let (rect, _) = ui.allocate_exact_size(vec2(170.0, 36.0), Sense::hover());
+                    let mut id = self.settings.igdb_client_id.clone();
+                    let r = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            super::text_field(ui, &pal, rect, Id::unique("igdb-id"), &mut id, "Client ID", None, reduced)
+                        })
+                        .inner;
+                    if r.changed() {
+                        self.settings.igdb_client_id = id.trim().to_string();
+                        self.settings_changed(false);
+                    }
+                    changed |= r.lost_focus();
+                },
+            );
+            if changed {
+                self.keys_changed();
+            }
         });
     }
 

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
-const WORKERS: usize = 2;
+const WORKERS: usize = 3;
 const MAX_FILE_BYTES: u64 = 40 * 1024 * 1024;
 /// Keep at most this many pictures before dropping ones not drawn recently.
 const KEEP: usize = 160;
@@ -36,6 +36,8 @@ enum Job {
     Image { key: String, path: PathBuf, w: u32, h: u32 },
     /// The icon Windows shows for a file (an exe's own icon, a shortcut's target's).
     Icon { key: String, path: PathBuf, size: u32 },
+    /// A picture on the web (artwork picker thumbnails), cached on disk.
+    Remote { key: String, url: String, w: u32, h: u32 },
 }
 
 struct Done {
@@ -79,7 +81,24 @@ impl Artwork {
                     };
                     let (key, image) = match job {
                         Job::Image { key, path, w, h } => (key, load_image(&path, w, h)),
-                        Job::Icon { key, path, size } => (key, crate::shellicon::file_icon(&path, size)),
+                        Job::Icon { key, path, size } => {
+                            // Windows' icon reader sometimes fails when several run at
+                            // once (busy at start-up): try a few times before giving up.
+                            let mut icon = None;
+                            for attempt in 0..4 {
+                                icon = crate::shellicon::file_icon(&path, size);
+                                if icon.is_some() || !path.exists() {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(150 * (attempt + 1)));
+                            }
+                            (key, icon)
+                        }
+                        Job::Remote { key, url, w, h } => {
+                            let file = crate::paths::cache_dir().join("thumbs").join(crate::metadata::cache_name(&url));
+                            let ok = file.is_file() || crate::net::download_image(&url, &file).is_ok();
+                            (key, if ok { load_image(&file, w, h) } else { None })
+                        }
                     };
                     if done_tx.send(Done { key, image }).is_err() {
                         return;
@@ -118,6 +137,13 @@ impl Artwork {
         let (w, h) = (round_up(w), round_up(h));
         let key = format!("img|{w}x{h}|{}", path.display());
         self.get(key.clone(), || Job::Image { key, path: path.to_path_buf(), w, h })
+    }
+
+    /// A picture from the web, shrunk to fit in `w` x `h` pixels.
+    pub fn remote(&mut self, url: &str, w: u32, h: u32) -> Art {
+        let (w, h) = (round_up(w), round_up(h));
+        let key = format!("web|{w}x{h}|{url}");
+        self.get(key.clone(), || Job::Remote { key, url: url.to_string(), w, h })
     }
 
     /// The icon Windows shows for a file, about `size` pixels.

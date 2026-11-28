@@ -288,6 +288,40 @@ pub fn text_field(
     ui.put(text_rect, edit)
 }
 
+/// A themed multi-line text box at `rect` (scrolls when the text is longer).
+pub fn text_area(ui: &mut Ui, pal: &Palette, rect: Rect, id: Id, text: &mut String, hint: &str, reduced: bool) -> Response {
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let f = ui.ctx().animate_bool_with_time(id.with("focus"), focused, if reduced { 0.0 } else { 0.16 });
+    let p = ui.painter();
+    if f > 0.0 {
+        glow(p, rect, 10.0, pal.accent.gamma_multiply(0.22 * f), 14.0);
+    }
+    p.rect_filled(rect, CornerRadius::same(10), mix(pal.background, pal.surface, 0.6));
+    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0 + 0.5 * f, mix(pal.border, pal.accent, f)), StrokeKind::Inside);
+    let inner = rect.shrink2(vec2(14.0, 10.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(id.with("scroll"))
+            .max_height(inner.height())
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(text)
+                        .id(id)
+                        .frame(egui::Frame::NONE)
+                        .margin(Margin::ZERO)
+                        .font(regular(14.0))
+                        .text_color(pal.text)
+                        .hint_text(RichText::new(hint).color(pal.faint).font(regular(14.0)))
+                        .desired_width(inner.width() - 12.0)
+                        .desired_rows(((inner.height() / 19.0) as usize).max(1)),
+                )
+            })
+            .inner
+    })
+    .inner
+}
+
 /// A colour picked from a game's name: the same game always gets the same one.
 pub fn name_hue(seed: &str) -> f32 {
     let hash = seed.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));

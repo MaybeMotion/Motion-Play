@@ -1,6 +1,6 @@
 //! The left-hand sidebar: logo, pages, what's playing, and the Add game button.
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, CornerRadius, Layout, Rect, RichText, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Rect, RichText, Sense, Ui};
 use motion_ui::style::{mix, regular, semibold};
 
 use super::{action_button, glyph, Glyph, Kind};
@@ -78,7 +78,39 @@ impl PlayApp {
             ui.label(RichText::new(format!("Version {}", crate::VERSION)).font(regular(11.5)).color(pal.faint));
             ui.add_space(8.0);
             self.now_playing(ui, now);
+            self.fetch_progress(ui, now);
         });
+    }
+
+    /// While artwork and details are being looked up: a quiet line with a slim bar.
+    fn fetch_progress(&mut self, ui: &mut Ui, now: f64) {
+        let pending = self.fetcher.pending();
+        let total = self.fetcher.batch_total.max(pending);
+        let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("fetch-progress"), pending > 0, if self.reduced { 0.0 } else { 0.3 });
+        if shown <= 0.0 {
+            return;
+        }
+        let pal = self.pal.clone();
+        ui.add_space(6.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        let p = ui.painter();
+        let done = total.saturating_sub(pending);
+        let text = if pending > 0 { format!("Getting artwork · {done} of {total}") } else { "Artwork up to date".to_string() };
+        p.text(pos2(rect.left() + 2.0, rect.top() + 8.0), Align2::LEFT_CENTER, text, regular(11.5), pal.muted.gamma_multiply(shown));
+        let bar = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 22.0), vec2(rect.width() - 4.0, 4.0));
+        p.rect_filled(bar, CornerRadius::same(2), pal.text.gamma_multiply(0.08 * shown));
+        let target = if total == 0 { 1.0 } else { done as f32 / total as f32 };
+        let v = ui.ctx().animate_value_with_time(egui::Id::unique("fetch-bar"), target, if self.reduced { 0.0 } else { 0.4 });
+        let fill = Rect::from_min_size(bar.min, vec2((bar.width() * v).max(4.0), bar.height()));
+        p.rect_filled(fill, CornerRadius::same(2), pal.accent.gamma_multiply(shown));
+        if pending > 0 && !self.reduced {
+            // A soft sheen gliding along the filled part.
+            let t = (now * 0.8).fract() as f32;
+            let x = fill.left() + t * fill.width();
+            let clip = p.with_clip_rect(fill);
+            super::glow(&clip, Rect::from_center_size(pos2(x, fill.center().y), vec2(14.0, 4.0)), 2.0, Color32::from_white_alpha(60), 10.0);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
     }
 
     /// While a game runs: its name with a gently pulsing dot.

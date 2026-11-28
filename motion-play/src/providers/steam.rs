@@ -107,27 +107,40 @@ fn read_manifest(path: &Path, library: &Path, steam: &Path) -> Option<DetectedGa
     })
 }
 
-/// Steam's own cached cover for a game, if it has one on disk. Steam has used
-/// three layouts: `<id>\library_600x900.jpg`, a hashed subfolder
-/// `<id>\<hash>\library_capsule.jpg` (current), and `<id>_library_600x900.jpg` (old).
+/// Steam's own cached cover for a game, if it has one on disk.
 fn cover_for(steam: &Path, id: u32) -> Option<PathBuf> {
+    cached_art(steam, id, &["library_600x900.jpg", "library_capsule.jpg"])
+}
+
+/// A picture from Steam's library cache. Steam has used three layouts:
+/// `<id>\<file>`, a hashed subfolder `<id>\<hash>\<file>` (current), and
+/// `<id>_<file>` (old). `names` are tried in order of preference.
+pub fn cached_art(steam: &Path, id: u32, names: &[&str]) -> Option<PathBuf> {
     let cache = steam.join("appcache").join("librarycache");
     let dir = cache.join(id.to_string());
-    let direct = dir.join("library_600x900.jpg");
-    if direct.is_file() {
-        return Some(direct);
+    for name in names {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        // The newest copy in a hashed subfolder.
+        let hashed = std::fs::read_dir(&dir).ok().and_then(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path().join(name))
+                .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p)))
+                .max_by_key(|(t, _)| *t)
+                .map(|(_, p)| p)
+        });
+        if hashed.is_some() {
+            return hashed;
+        }
+        let old = cache.join(format!("{id}_{name}"));
+        if old.is_file() {
+            return Some(old);
+        }
     }
-    // The newest capsule in a hashed subfolder.
-    let hashed = std::fs::read_dir(&dir).ok().and_then(|entries| {
-        entries
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .flat_map(|e| ["library_capsule.jpg", "library_600x900.jpg"].map(|n| e.path().join(n)))
-            .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p)))
-            .max_by_key(|(t, _)| *t)
-            .map(|(_, p)| p)
-    });
-    hashed.or_else(|| Some(cache.join(format!("{id}_library_600x900.jpg"))).filter(|p| p.is_file()))
+    None
 }
 
 /// The SteamID64 of the account last signed in to Steam on this PC.

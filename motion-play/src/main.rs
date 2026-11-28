@@ -9,6 +9,7 @@ mod db;
 mod filedialog;
 mod game;
 mod launch;
+mod metadata;
 mod net;
 mod paths;
 mod providers;

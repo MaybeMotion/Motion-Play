@@ -85,6 +85,15 @@ pub struct Settings {
     pub steam_api_key: String,
     /// SteamID64 to list owned games for; empty = the account signed in to Steam here.
     pub steam_id: String,
+    /// Look up artwork and details online by themselves (results are cached, so this works offline afterwards).
+    pub auto_fetch: bool,
+    /// Your own SteamGridDB API key (covers, banners, logos and icons for any game). Stored encrypted.
+    #[serde(with = "crate::secrets::field")]
+    pub steamgriddb_key: String,
+    /// Your own IGDB (Twitch developer) app, for details of games that aren't on Steam.
+    pub igdb_client_id: String,
+    #[serde(with = "crate::secrets::field")]
+    pub igdb_client_secret: String,
     /// Library filter: only this store's games (None = every store).
     pub store_filter: Option<String>,
     /// Library filter: hide games that aren't installed.
@@ -103,6 +112,10 @@ impl Default for Settings {
             minimise_on_launch: true,
             steam_api_key: String::new(),
             steam_id: String::new(),
+            auto_fetch: true,
+            steamgriddb_key: String::new(),
+            igdb_client_id: String::new(),
+            igdb_client_secret: String::new(),
             store_filter: None,
             installed_only: false,
         }

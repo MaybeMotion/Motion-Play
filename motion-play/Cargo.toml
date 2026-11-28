@@ -27,7 +27,7 @@ toml = "1"
 # rusqlite (bundled): the library database; SQLite is compiled in, nothing to install.
 rusqlite = { version = "0.43", features = ["bundled"] }
 # image: decodes cover art (PNG, JPEG, WebP) on background threads.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
 # raw-window-handle: gets the window's HWND for Mica and the title bar.
 raw-window-handle = "0.6"
 # ureq: small blocking HTTP client (Steam Web API; artwork in Stage 3), same as MotionHub.

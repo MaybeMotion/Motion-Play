@@ -23,6 +23,141 @@ pub struct Game {
     pub last_played: Option<i64>,
     /// Cover image, stored relative to the data folder (see `paths::resolve`).
     pub cover: Option<String>,
+    /// Wide banner for the game page, its logo, and a square icon.
+    pub hero: Option<String>,
+    pub logo: Option<String>,
+    pub icon: Option<String>,
+    /// Description, developer and so on: fetched, with your own edits on top.
+    pub details: Details,
+    /// Your edits only (what `details` was changed to), by field name.
+    pub overrides: std::collections::HashMap<String, String>,
+    /// When details were last looked up (None = never).
+    pub meta_fetched_at: Option<i64>,
+    /// When missing artwork was last looked for (None = never).
+    pub art_checked_at: Option<i64>,
+}
+
+/// The four kinds of artwork a game can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArtKind {
+    Cover,
+    Hero,
+    Logo,
+    Icon,
+}
+
+impl ArtKind {
+    pub const ALL: [ArtKind; 4] = [ArtKind::Cover, ArtKind::Hero, ArtKind::Logo, ArtKind::Icon];
+
+    /// Name stored in the database.
+    pub fn key(self) -> &'static str {
+        match self {
+            ArtKind::Cover => "cover",
+            ArtKind::Hero => "hero",
+            ArtKind::Logo => "logo",
+            ArtKind::Icon => "icon",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArtKind::Cover => "Cover",
+            ArtKind::Hero => "Banner",
+            ArtKind::Logo => "Logo",
+            ArtKind::Icon => "Icon",
+        }
+    }
+}
+
+impl Game {
+    pub fn art(&self, kind: ArtKind) -> Option<&String> {
+        match kind {
+            ArtKind::Cover => self.cover.as_ref(),
+            ArtKind::Hero => self.hero.as_ref(),
+            ArtKind::Logo => self.logo.as_ref(),
+            ArtKind::Icon => self.icon.as_ref(),
+        }
+    }
+}
+
+/// Descriptive details about a game.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Details {
+    pub description: String,
+    pub developer: String,
+    pub publisher: String,
+    /// "2020-08-11" when the exact day is known, else whatever the source said.
+    pub release_date: String,
+    pub genres: Vec<String>,
+}
+
+impl Details {
+    /// The fields that can be edited, as (name, text) pairs.
+    pub fn fields(&self) -> [(&'static str, String); 5] {
+        [
+            ("description", self.description.clone()),
+            ("developer", self.developer.clone()),
+            ("publisher", self.publisher.clone()),
+            ("release_date", self.release_date.clone()),
+            ("genres", self.genres.join(", ")),
+        ]
+    }
+
+    /// Puts your edit of one field on top.
+    pub fn apply(&mut self, field: &str, value: &str) {
+        match field {
+            "description" => self.description = value.to_string(),
+            "developer" => self.developer = value.to_string(),
+            "publisher" => self.publisher = value.to_string(),
+            "release_date" => self.release_date = value.to_string(),
+            "genres" => self.genres = split_genres(value),
+            _ => {}
+        }
+    }
+}
+
+/// "Action, Indie ,  RPG" → ["Action", "Indie", "RPG"].
+pub fn split_genres(text: &str) -> Vec<String> {
+    text.split([',', ';']).map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect()
+}
+
+/// Turns "11 Aug, 2020", "Aug 11, 2020" or "2020-08-11" into "2020-08-11".
+/// Anything it can't read is kept as it was.
+pub fn normalise_date(text: &str) -> String {
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let t = text.trim();
+    let words: Vec<String> = t.replace(',', " ").split_whitespace().map(|w| w.to_lowercase()).collect();
+    let month = |w: &str| MONTHS.iter().position(|m| w.starts_with(m)).map(|i| i + 1);
+    let (mut day, mut mon, mut year) = (None, None, None);
+    for w in &words {
+        if let Some(m) = month(w) {
+            mon = Some(m);
+        } else if let Ok(n) = w.parse::<u32>() {
+            if n > 31 {
+                year = Some(n);
+            } else {
+                day = Some(n);
+            }
+        }
+    }
+    match (day, mon, year) {
+        (Some(d), Some(m), Some(y)) => format!("{y:04}-{m:02}-{d:02}"),
+        _ => t.to_string(),
+    }
+}
+
+/// Seconds since 1970 → "2020-08-11".
+pub fn iso_date(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// What's needed to add a game.
@@ -91,6 +226,21 @@ mod tests {
         assert_eq!(sort_name("A Plague Tale"), "plague tale");
         assert_eq!(sort_name("The"), "the");
         assert_eq!(sort_name("  Celeste "), "celeste");
+    }
+
+    #[test]
+    fn release_dates_and_genres() {
+        assert_eq!(normalise_date("11 Aug, 2020"), "2020-08-11");
+        assert_eq!(normalise_date("Aug 11, 2020"), "2020-08-11");
+        assert_eq!(normalise_date("Coming soon"), "Coming soon");
+        assert_eq!(normalise_date("Q3 2026"), "Q3 2026");
+        assert_eq!(iso_date(1_597_104_000), "2020-08-11");
+        assert_eq!(split_genres(" Action, Indie ;; RPG "), vec!["Action", "Indie", "RPG"]);
+        let mut d = Details::default();
+        d.apply("genres", "A, B");
+        d.apply("developer", "Me");
+        assert_eq!(d.genres, vec!["A", "B"]);
+        assert_eq!(d.fields()[1].1, "Me");
     }
 
     #[test]
