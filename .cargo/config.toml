@@ -1,0 +1,4 @@
+# Link the C runtime statically so MotionPlay.exe is one self-contained file
+# (no VCRUNTIME140.dll needed), like the other Motion apps.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

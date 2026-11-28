@@ -1,0 +1,702 @@
+//! The MotionPlay window: app state, page routing, theme and backdrop, and the
+//! actions the pages call (launch, add, edit, remove).
+//!
+//! The UI thread only draws and reacts. Anything slow (starting a game, file
+//! dialogs, decoding cover art, reading exe icons) runs on background threads
+//! and reports back over channels, so the window never freezes. Nothing
+//! repaints while idle.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+use eframe::egui::{self, vec2, Color32, Key, Margin, Stroke, Ui};
+use motion_theme::Theme;
+use motion_ui::anim;
+use motion_ui::style::{self, mix, Palette};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::artwork::Artwork;
+use crate::db::Db;
+use crate::game::Game;
+use crate::launch::{self, LaunchEvent};
+use crate::providers::{self, manual::ManualLaunch};
+use crate::settings::{Animations, Settings, Sort};
+use crate::ui::{self, editor::Editor, overlay::Overlays};
+
+pub const SIDEBAR_WIDTH: f32 = 232.0;
+/// New page: fade in while drifting up into place.
+pub const PAGE_SECS: f64 = 0.28;
+const THEME_FADE_SECS: f64 = 0.35;
+/// How long a launched game shows "Starting…" if MotionPlay can't follow its process.
+const STARTING_SECS: f64 = 6.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Route {
+    Library,
+    Settings,
+}
+
+pub struct PlayApp {
+    pub settings: Settings,
+    pub themes: Vec<Theme>,
+    /// The palette being drawn (mid-crossfade while the theme changes).
+    pub pal: Palette,
+    target_pal: Palette,
+    fade_from: Option<(Palette, f64)>,
+    pub reduced: bool,
+    hwnd: isize,
+    ctx: egui::Context,
+    /// Mica is on (Windows 11 22H2+, Transparency effects on, setting on).
+    pub glass: bool,
+
+    pub db: Db,
+    pub games: Vec<Game>,
+    pub art: Artwork,
+    pub brand: egui::TextureHandle,
+    /// Gradient backgrounds for games without cover art, by game id.
+    tiles: HashMap<i64, egui::TextureHandle>,
+    tiles_dark: bool,
+
+    pub route: Route,
+    pub route_since: f64,
+    /// When the library grid first appeared (its cards cascade in from here).
+    pub library_since: Option<f64>,
+    pub search: String,
+    pub focus_search: bool,
+    /// The card picked with the keyboard (or last clicked).
+    pub selected: Option<i64>,
+    /// Scroll the selected card into view on the next frame.
+    pub reveal_selected: bool,
+    /// How many cards fit in a row (for arrow-key moves), from the last frame.
+    pub grid_cols: usize,
+
+    pub editor: Option<Editor>,
+    pub overlay: Overlays,
+
+    launch_tx: Sender<LaunchEvent>,
+    launch_rx: Receiver<LaunchEvent>,
+    /// Games launched and not yet confirmed started, and when.
+    pub starting: HashMap<i64, f64>,
+    /// Games whose process MotionPlay is following.
+    pub running: HashSet<i64>,
+
+    /// Changes to the shared suite.toml (from any Motion app).
+    suite_rx: Receiver<motion_theme::suite::Suite>,
+    /// Automated UI checks (test copies only).
+    pub test: crate::testhook::TestHook,
+}
+
+impl PlayApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let mut hwnd = 0;
+        if let Ok(handle) = cc.window_handle() {
+            if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                hwnd = h.hwnd.get();
+            }
+        }
+        style::install_fonts(&ctx);
+
+        let mut settings = Settings::load();
+        let (themes, _) = motion_theme::load_themes();
+        // Follow the suite's theme (chosen in MotionHub or another Motion app).
+        if settings.follow_suite {
+            if let Some(suite) = motion_theme::suite::load() {
+                if let Some(theme) = suite.theme.filter(|t| themes.iter().any(|x| &x.id == t)) {
+                    settings.theme = theme;
+                }
+                if let Some(a) = suite.animations.as_deref().and_then(Animations::parse) {
+                    settings.animations = a;
+                }
+            }
+        }
+        let pal = Palette::from_theme(motion_theme::find(&themes, &settings.theme));
+        let (db, db_problem) = Db::open();
+        let games = db.load_games();
+        let (launch_tx, launch_rx) = channel();
+
+        let mut app = Self {
+            reduced: settings.reduced_motion(),
+            settings,
+            themes,
+            target_pal: pal.clone(),
+            pal,
+            fade_from: None,
+            hwnd,
+            ctx: ctx.clone(),
+            glass: false,
+            db,
+            games,
+            art: Artwork::new(&ctx),
+            brand: crate::brand::texture(&ctx),
+            tiles: HashMap::new(),
+            tiles_dark: true,
+            route: Route::Library,
+            route_since: 0.0,
+            library_since: None,
+            search: String::new(),
+            focus_search: false,
+            selected: None,
+            reveal_selected: false,
+            grid_cols: 1,
+            editor: None,
+            overlay: Overlays::default(),
+            launch_tx,
+            launch_rx,
+            starting: HashMap::new(),
+            running: HashSet::new(),
+            suite_rx: {
+                let (tx, rx) = channel();
+                let wake = ctx.clone();
+                motion_theme::suite::watch(move |s| {
+                    let _ = tx.send(s);
+                    wake.request_repaint();
+                });
+                rx
+            },
+            test: Default::default(),
+        };
+        if let Some(problem) = db_problem {
+            app.toast(problem, 0.0);
+        }
+        app.test_seed();
+        app.apply_theme(&ctx);
+        app
+    }
+
+    // ------------------------------------------------------------ theme + backdrop
+
+    fn current_theme(&self) -> Theme {
+        motion_theme::find(&self.themes, &self.settings.theme).clone()
+    }
+
+    /// Applies the chosen theme straight away (start-up, backdrop change).
+    pub fn apply_theme(&mut self, ctx: &egui::Context) {
+        let theme = self.current_theme();
+        self.target_pal = Palette::from_theme(&theme);
+        self.pal = self.target_pal.clone();
+        self.fade_from = None;
+        self.pal.apply_to(ctx);
+        self.apply_backdrop();
+    }
+
+    /// Switches theme with a short crossfade. `share`: also tell the other Motion apps.
+    pub fn set_theme(&mut self, id: String, ctx: &egui::Context, share: bool) {
+        if id == self.settings.theme {
+            return;
+        }
+        self.settings.theme = id;
+        self.settings.save();
+        if share && self.settings.follow_suite {
+            self.write_suite();
+        }
+        let now = ctx.input(|i| i.time);
+        self.fade_from = (!self.reduced).then(|| (self.pal.clone(), now));
+        self.target_pal = Palette::from_theme(&self.current_theme());
+        if self.fade_from.is_none() {
+            self.pal = self.target_pal.clone();
+            self.pal.apply_to(ctx);
+        }
+        self.apply_backdrop();
+        ctx.request_repaint();
+    }
+
+    pub fn apply_backdrop(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let pal = &self.target_pal;
+        // winit owns the window's light/dark flag (it would undo ours), so tell it too.
+        let theme = if pal.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light };
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
+        // Mica only under dark themes: over Mica, Windows draws the title bar
+        // dark whatever we ask, and colouring it ourselves switches Mica off,
+        // so light themes get a clean solid window with a matching title bar.
+        let want = self.settings.glass && pal.dark && motion_ui::winprefs::transparency_enabled();
+        self.glass = motion_ui::win::set_mica(self.hwnd, want, pal.dark);
+        if !self.glass {
+            let bg = pal.background;
+            let fg = pal.text;
+            motion_ui::win::style_title_bar(self.hwnd, pal.dark, [bg.r(), bg.g(), bg.b()], [fg.r(), fg.g(), fg.b()]);
+        }
+    }
+
+    fn step_theme_fade(&mut self, ctx: &egui::Context, now: f64) {
+        let Some((from, since)) = &self.fade_from else { return };
+        let t = anim::ease_in_out_cubic(anim::progress(now, *since, THEME_FADE_SECS, false));
+        self.pal = ui::blend(from, &self.target_pal, t);
+        if t >= 1.0 {
+            self.pal = self.target_pal.clone();
+            self.fade_from = None;
+        } else {
+            ctx.request_repaint();
+        }
+        self.pal.apply_to(ctx);
+    }
+
+    /// Saves settings after a change on the Settings page.
+    pub fn settings_changed(&mut self, share: bool) {
+        self.reduced = self.settings.reduced_motion();
+        self.settings.save();
+        if share && self.settings.follow_suite {
+            self.write_suite();
+        }
+    }
+
+    /// Shares the theme and motion setting with the other Motion apps.
+    pub fn write_suite(&self) {
+        let current = motion_theme::suite::load().unwrap_or_default();
+        let suite = motion_theme::suite::Suite {
+            theme: Some(self.settings.theme.clone()),
+            animations: Some(self.settings.animations.as_str().to_string()),
+            written_by: Some(crate::APP_NAME.to_string()),
+        };
+        // Only write when something changed, so apps don't bounce changes back and forth.
+        if current.theme != suite.theme || current.animations != suite.animations {
+            let _ = motion_theme::suite::save(&suite);
+        }
+    }
+
+    /// Another Motion app changed the shared look: follow it.
+    fn follow_suite(&mut self, ctx: &egui::Context) {
+        while let Ok(suite) = self.suite_rx.try_recv() {
+            if !self.settings.follow_suite {
+                continue;
+            }
+            if let Some(theme) = suite.theme.filter(|t| *t != self.settings.theme) {
+                if self.themes.iter().any(|x| x.id == theme) {
+                    self.set_theme(theme, ctx, false);
+                }
+            }
+            if let Some(a) = suite.animations.as_deref().and_then(Animations::parse) {
+                if a != self.settings.animations {
+                    self.settings.animations = a;
+                    self.settings_changed(false);
+                }
+            }
+        }
+    }
+
+    /// Fill for the main area: solid, or slightly see-through over Mica.
+    pub fn content_fill(&self) -> Color32 {
+        if self.glass {
+            self.pal.background.gamma_multiply(0.86)
+        } else {
+            self.pal.background
+        }
+    }
+
+    pub fn sidebar_fill(&self) -> Color32 {
+        if self.glass {
+            mix(self.pal.background, self.pal.surface, 0.2).gamma_multiply(0.55)
+        } else {
+            mix(self.pal.background, self.pal.surface, 0.28)
+        }
+    }
+
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    // ------------------------------------------------------------ library
+
+    /// The games the grid shows: not hidden, matching the search, sorted.
+    pub fn visible_games(&self) -> Vec<Game> {
+        let words: Vec<String> = self.search.split_whitespace().map(|w| w.to_lowercase()).collect();
+        let mut shown: Vec<Game> = self
+            .games
+            .iter()
+            .filter(|g| !g.hidden)
+            .filter(|g| {
+                let name = g.name.to_lowercase();
+                words.iter().all(|w| name.contains(w.as_str()))
+            })
+            .cloned()
+            .collect();
+        match self.settings.sort {
+            Sort::Name => shown.sort_by(|a, b| a.sort_name.cmp(&b.sort_name)),
+            Sort::RecentlyPlayed => shown.sort_by(|a, b| {
+                b.last_played.unwrap_or(0).cmp(&a.last_played.unwrap_or(0)).then_with(|| a.sort_name.cmp(&b.sort_name))
+            }),
+            Sort::RecentlyAdded => shown.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| b.id.cmp(&a.id))),
+        }
+        shown
+    }
+
+    pub fn game(&self, id: i64) -> Option<&Game> {
+        self.games.iter().find(|g| g.id == id)
+    }
+
+    fn reload_games(&mut self) {
+        self.games = self.db.load_games();
+        if self.selected.is_some_and(|id| self.game(id).is_none()) {
+            self.selected = None;
+        }
+    }
+
+    /// The gradient behind a cover-less game (rebuilt when switching light/dark).
+    pub fn tile(&mut self, game: &Game) -> egui::TextureHandle {
+        if self.tiles_dark != self.pal.dark {
+            self.tiles.clear();
+            self.tiles_dark = self.pal.dark;
+        }
+        let dark = self.pal.dark;
+        let ctx = self.ctx.clone();
+        self.tiles
+            .entry(game.id)
+            .or_insert_with(|| ctx.load_texture(format!("tile-{}", game.id), ui::gradient_tile(&game.name, dark), crate::artwork::texture_options()))
+            .clone()
+    }
+
+    /// The file whose icon stands in for missing cover art.
+    pub fn icon_file(game: &Game) -> Option<PathBuf> {
+        if game.provider != providers::manual::ID {
+            return None;
+        }
+        let l = ManualLaunch::from_game(game);
+        let t = l.target.trim().trim_matches('"');
+        (!t.is_empty() && !providers::manual::is_link(t)).then(|| PathBuf::from(t))
+    }
+
+    // ------------------------------------------------------------ launching
+
+    pub fn is_starting(&self, id: i64) -> bool {
+        self.starting.contains_key(&id)
+    }
+
+    pub fn is_running(&self, id: i64) -> bool {
+        self.running.contains(&id)
+    }
+
+    /// Starts a game through its provider.
+    pub fn play(&mut self, id: i64, now: f64) {
+        let Some(game) = self.game(id).cloned() else { return };
+        if self.is_starting(id) {
+            return;
+        }
+        if self.is_running(id) {
+            self.toast(format!("{} is already running.", game.name), now);
+            return;
+        }
+        match providers::find(&game.provider).launch(&game) {
+            Ok(plan) => {
+                self.starting.insert(id, now);
+                launch::start(&self.ctx, self.launch_tx.clone(), id, plan);
+            }
+            Err(why) => self.toast(why, now),
+        }
+    }
+
+    fn poll_launches(&mut self, ctx: &egui::Context, now: f64) {
+        while let Ok(event) = self.launch_rx.try_recv() {
+            match event {
+                LaunchEvent::Started { game_id, tracked } => {
+                    let when = crate::paths::now_secs();
+                    self.db.set_last_played(game_id, when);
+                    if let Some(g) = self.games.iter_mut().find(|g| g.id == game_id) {
+                        g.last_played = Some(when);
+                    }
+                    if tracked {
+                        self.starting.remove(&game_id);
+                        self.running.insert(game_id);
+                    }
+                    // Otherwise it was started through something else (a store
+                    // link): it keeps saying "Starting…" for a moment, then
+                    // there's nothing more to follow.
+                    if self.settings.minimise_on_launch && !crate::test_offscreen() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        crate::window::trim_memory_soon(self.hwnd);
+                    }
+                }
+                LaunchEvent::Failed { game_id, why } => {
+                    self.starting.remove(&game_id);
+                    self.toast(why, now);
+                }
+                LaunchEvent::Exited { game_id } => {
+                    self.starting.remove(&game_id);
+                    self.running.remove(&game_id);
+                }
+            }
+        }
+        // Untracked launches stop saying "Starting…" after a few seconds.
+        let before = self.starting.len();
+        self.starting.retain(|_, since| now - *since < STARTING_SECS);
+        if !self.starting.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else if before > 0 {
+            ctx.request_repaint();
+        }
+    }
+
+    // ------------------------------------------------------------ add / edit / remove
+
+    pub fn open_editor_new(&mut self, target: Option<&Path>, now: f64) {
+        self.editor = Some(Editor::new_game(target, now));
+    }
+
+    pub fn open_editor_for(&mut self, id: i64, now: f64) {
+        if let Some(game) = self.game(id).cloned() {
+            self.editor = Some(Editor::edit(&game, now));
+        }
+    }
+
+    /// Saves the editor's game. Returns an error to show in the dialog.
+    pub fn save_editor(&mut self, ed: &Editor, now: f64) -> Result<(), String> {
+        let launch = ed.launch();
+        let name = ed.name.trim().to_string();
+        let id = match ed.game_id {
+            None => {
+                let game = self.db.upsert_game(&providers::manual::new_game(&name, &launch))?;
+                self.selected = Some(game.id);
+                self.reveal_selected = true;
+                self.toast(format!("Added {name} to your library."), now);
+                game.id
+            }
+            Some(id) => {
+                let mut game = self.game(id).cloned().ok_or("This game isn't in the library any more.")?;
+                game.name = name.clone();
+                if game.provider == providers::manual::ID {
+                    game.launch = launch.to_json();
+                    game.install_dir = ed.install_dir();
+                }
+                self.db.update_game(&game)?;
+                game.id
+            }
+        };
+        match &ed.cover {
+            ui::editor::CoverChoice::Keep => {}
+            ui::editor::CoverChoice::Remove => self.replace_cover(id, None)?,
+            ui::editor::CoverChoice::New(path) => self.replace_cover(id, Some(path))?,
+        }
+        self.reload_games();
+        Ok(())
+    }
+
+    /// Copies a picture into MotionPlay's own folder as the game's cover (so it
+    /// keeps working if the original moves), or removes the cover.
+    fn replace_cover(&mut self, id: i64, source: Option<&Path>) -> Result<(), String> {
+        let old = self.game(id).and_then(|g| g.cover.clone()).map(|c| crate::paths::resolve(&c));
+        match source {
+            Some(src) => {
+                let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "png".into());
+                let dir = crate::paths::art_dir(id);
+                std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't save the cover: {e}"))?;
+                // A new name each time, so nothing shows a stale cached picture.
+                let dest = dir.join(format!("cover-{}.{ext}", crate::paths::now_secs()));
+                std::fs::copy(src, &dest).map_err(|e| format!("Couldn't copy the cover picture: {e}"))?;
+                self.db.set_cover(id, Some(&crate::paths::to_stored(&dest)))?;
+            }
+            None => self.db.set_cover(id, None)?,
+        }
+        if let Some(old) = old {
+            self.art.forget(&old);
+            // Only ever delete covers MotionPlay made itself.
+            if old.starts_with(crate::paths::art_dir(id)) {
+                let _ = std::fs::remove_file(&old);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ask_remove(&mut self, id: i64, now: f64) {
+        if let Some(g) = self.game(id) {
+            self.overlay.confirm = Some(ui::overlay::Confirm::new(id, g.name.clone(), now));
+        }
+    }
+
+    /// Removes a game from the library. Its files are never touched.
+    pub fn remove_game(&mut self, id: i64, now: f64) {
+        let name = self.game(id).map(|g| g.name.clone()).unwrap_or_default();
+        match self.db.delete_game(id) {
+            Ok(()) => {
+                let dir = crate::paths::art_dir(id);
+                if dir.starts_with(crate::paths::cache_dir()) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                self.tiles.remove(&id);
+                self.reload_games();
+                self.toast(format!("Removed {name} from your library."), now);
+            }
+            Err(e) => self.toast(format!("Couldn't remove {name}: {e}"), now),
+        }
+    }
+
+    /// Opens the folder a game's file is in, with the file selected.
+    pub fn open_location(&mut self, id: i64, now: f64) {
+        let Some(path) = self.game(id).and_then(Self::icon_file) else {
+            self.toast("This game doesn't have a file on this PC.", now);
+            return;
+        };
+        if !path.exists() {
+            self.toast(format!("Can't find {}.", path.display()), now);
+            return;
+        }
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+
+    /// Several game files dropped at once: add them all.
+    fn add_many(&mut self, files: &[PathBuf], now: f64) {
+        let mut added = 0;
+        for f in files {
+            let launch = ManualLaunch { target: f.display().to_string(), ..Default::default() };
+            let name = providers::manual::suggest_name(&launch.target);
+            if let Ok(g) = self.db.upsert_game(&providers::manual::new_game(&name, &launch)) {
+                added += 1;
+                self.selected = Some(g.id);
+            }
+        }
+        self.reload_games();
+        self.reveal_selected = true;
+        self.toast(format!("Added {added} game{} to your library.", if added == 1 { "" } else { "s" }), now);
+    }
+
+    /// Test copies only (MOTIONPLAY_TEST_OFFSCREEN): `MOTIONPLAY_TEST_ADD` adds
+    /// games at start-up, as `target` or `target>cover picture`, separated by `;`.
+    fn test_seed(&mut self) {
+        if !crate::test_offscreen() || !self.games.is_empty() {
+            return;
+        }
+        let Some(list) = std::env::var_os("MOTIONPLAY_TEST_ADD") else { return };
+        for entry in list.to_string_lossy().split(';').filter(|e| !e.trim().is_empty()) {
+            let (target, cover) = entry.split_once('>').map_or((entry, None), |(t, c)| (t, Some(c)));
+            let launch = ManualLaunch { target: target.trim().to_string(), ..Default::default() };
+            let mut name = providers::manual::suggest_name(&launch.target);
+            if name.is_empty() {
+                name = launch.target.clone();
+            }
+            if let Ok(g) = self.db.upsert_game(&providers::manual::new_game(&name, &launch)) {
+                if let Some(c) = cover {
+                    let _ = self.replace_cover(g.id, Some(Path::new(c.trim())));
+                }
+            }
+        }
+        self.reload_games();
+    }
+
+    /// Files dragged in from Explorer.
+    fn handle_drops(&mut self, ctx: &egui::Context, now: f64) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if dropped.is_empty() {
+            return;
+        }
+        // Into an open dialog: a picture becomes the cover, a game file the target.
+        if let Some(ed) = &mut self.editor {
+            for p in &dropped {
+                ed.take_dropped(p);
+            }
+            return;
+        }
+        let files: Vec<PathBuf> = dropped.iter().filter(|p| p.is_file()).cloned().collect();
+        match files.len() {
+            0 => self.toast("Drop a game's .exe or shortcut here to add it.", now),
+            1 => self.open_editor_new(Some(&files[0]), now),
+            _ => self.add_many(&files, now),
+        }
+        self.go(Route::Library, now);
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    pub fn go(&mut self, route: Route, now: f64) {
+        if self.route != route {
+            self.route = route;
+            self.route_since = now;
+        }
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, now: f64) {
+        self.overlay.toast = Some((text.into(), now));
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context, now: f64) {
+        if self.editor.is_some() || self.overlay.confirm.is_some() {
+            return; // dialogs handle their own keys
+        }
+        let (find, add) = ctx.input(|i| (i.modifiers.command && i.key_pressed(Key::F), i.modifiers.command && i.key_pressed(Key::N)));
+        if find {
+            self.go(Route::Library, now);
+            self.focus_search = true;
+        }
+        if add {
+            self.open_editor_new(None, now);
+        }
+        if self.route == Route::Library {
+            self.grid_keys(ctx, now);
+        }
+    }
+}
+
+impl eframe::App for PlayApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.glass {
+            [0.0; 4] // let Mica show through
+        } else {
+            self.pal.background.to_normalized_gamma_f32()
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        self.art.poll(&ctx);
+        self.follow_suite(&ctx);
+        self.step_theme_fade(&ctx, now);
+        self.poll_launches(&ctx, now);
+        self.handle_drops(&ctx, now);
+        self.handle_keys(&ctx, now);
+        if self.library_since.is_none() {
+            self.library_since = Some(now);
+        }
+        let pal = self.pal.clone();
+
+        egui::Panel::left("nav")
+            .exact_size(SIDEBAR_WIDTH)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(self.sidebar_fill()).inner_margin(Margin::symmetric(14, 0)))
+            .show(ui, |ui| {
+                // Just a right-hand edge, not a full outline.
+                let r = ui.max_rect().expand2(vec2(14.0, 0.0));
+                ui.painter().vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, pal.border));
+                self.sidebar(ui, now);
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(self.content_fill()).inner_margin(Margin {
+                left: 40,
+                right: 40,
+                top: 30,
+                bottom: 0,
+            }))
+            .show(ui, |ui| {
+                let t = anim::progress(now, self.route_since, PAGE_SECS, self.reduced);
+                if t < 1.0 {
+                    ctx.request_repaint();
+                }
+                let e = anim::ease_out_cubic(t);
+                ui.set_opacity(e);
+                let route = self.route;
+                let salt = match route {
+                    Route::Library => "library",
+                    Route::Settings => "settings",
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt(salt)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(14.0 * (1.0 - e));
+                        match route {
+                            Route::Library => self.library_page(ui, now),
+                            Route::Settings => self.settings_page(ui, now),
+                        }
+                        ui.add_space(36.0);
+                    });
+            });
+
+        self.draw_editor(&ctx, now);
+        self.draw_overlays(&ctx, now);
+        self.run_test_hook(&ctx, now);
+    }
+}

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+# The shared look (motion-theme, motion-ui) lives next to this repo in
+# Desktop\MotionShared and is used by every Motion app.
+members = ["motion-play"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Louis B"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Keep debug builds reasonably fast for the UI.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

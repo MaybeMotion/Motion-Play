@@ -1,0 +1,173 @@
+//! The Settings page: look and feel, library view, and where things are kept.
+//! Stage 1 has the basics; stores, API keys, scan folders and start-with-Windows
+//! arrive with the stages that need them.
+
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui};
+use motion_ui::style::{color, mix, semibold};
+use motion_ui::widgets::{self, card, divider, group_label, row, segmented, toggle};
+
+use crate::app::PlayApp;
+use crate::settings::{Animations, CoverSize};
+
+impl PlayApp {
+    pub fn settings_page(&mut self, ui: &mut Ui, _now: f64) {
+        let pal = self.pal.clone();
+        let reduced = self.reduced;
+        let width = ui.available_width().min(860.0);
+        ui.set_max_width(width);
+        ui.label(egui::RichText::new("Settings").font(semibold(28.0)).color(pal.text));
+
+        // ---- appearance
+        group_label(ui, &pal, "Appearance");
+        self.theme_tiles(ui);
+        ui.add_space(12.0);
+        card(ui, &pal, |ui| {
+            row(ui, &pal, "Animations", "Auto follows Windows' animation effects setting.", |ui| {
+                let options = ["Auto", "Full", "Reduced"];
+                let mut i = match self.settings.animations {
+                    Animations::Auto => 0,
+                    Animations::Full => 1,
+                    Animations::Reduced => 2,
+                };
+                if segmented(ui, &pal, "animations", &options, &mut i, reduced) {
+                    self.settings.animations = [Animations::Auto, Animations::Full, Animations::Reduced][i];
+                    self.settings_changed(true);
+                }
+            });
+            divider(ui, &pal);
+            row(
+                ui,
+                &pal,
+                "Glass backdrop",
+                "Windows 11's Mica behind dark themes, when Windows' transparency effects are on.",
+                |ui| {
+                    if toggle(ui, &pal, &mut self.settings.glass, reduced).changed() {
+                        self.settings_changed(false);
+                        self.apply_backdrop();
+                    }
+                },
+            );
+            divider(ui, &pal);
+            row(
+                ui,
+                &pal,
+                "Use the Motion suite's theme",
+                "Follow the theme picked in MotionHub, and share changes made here with the other Motion apps.",
+                |ui| {
+                    if toggle(ui, &pal, &mut self.settings.follow_suite, reduced).changed() {
+                        self.settings_changed(false);
+                        if self.settings.follow_suite {
+                            // Adopt the suite's look straight away.
+                            if let Some(theme) = motion_theme::suite::load().and_then(|s| s.theme) {
+                                if self.themes.iter().any(|t| t.id == theme) {
+                                    let ctx = ui.ctx().clone();
+                                    self.set_theme(theme, &ctx, false);
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+        });
+
+        // ---- library
+        group_label(ui, &pal, "Library");
+        card(ui, &pal, |ui| {
+            row(ui, &pal, "Cover size", "How big games are in the grid.", |ui| {
+                let options = ["Small", "Medium", "Large"];
+                let mut i = match self.settings.cover_size {
+                    CoverSize::Small => 0,
+                    CoverSize::Medium => 1,
+                    CoverSize::Large => 2,
+                };
+                if segmented(ui, &pal, "cover-size", &options, &mut i, reduced) {
+                    self.settings.cover_size = [CoverSize::Small, CoverSize::Medium, CoverSize::Large][i];
+                    self.settings_changed(false);
+                }
+            });
+            divider(ui, &pal);
+            row(
+                ui,
+                &pal,
+                "Minimise when a game starts",
+                "MotionPlay steps aside and frees its memory, so it uses next to nothing while you play.",
+                |ui| {
+                    if toggle(ui, &pal, &mut self.settings.minimise_on_launch, reduced).changed() {
+                        self.settings_changed(false);
+                    }
+                },
+            );
+        });
+
+        // ---- about
+        group_label(ui, &pal, "About");
+        card(ui, &pal, |ui| {
+            row(
+                ui,
+                &pal,
+                "Library folder",
+                &format!("Your library, covers and settings: {}", crate::paths::data_dir().display()),
+                |ui| {
+                    if widgets::button(ui, &pal, "Open", widgets::ButtonKind::Secondary).clicked() {
+                        let dir = crate::paths::data_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    }
+                },
+            );
+            divider(ui, &pal);
+            widgets::info_row(ui, &pal, &format!("MotionPlay {}", crate::VERSION), "Part of the Motion suite.");
+        });
+    }
+
+    /// Every theme as a small swatch; the chosen one has an accent ring.
+    fn theme_tiles(&mut self, ui: &mut Ui) {
+        let pal = self.pal.clone();
+        let themes = self.themes.clone();
+        let width = ui.available_width();
+        let tile_w = 132.0;
+        let gap = 12.0;
+        let cols = (((width + gap) / (tile_w + gap)).floor() as usize).max(1);
+        let tile_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
+        let tile_h = 84.0;
+        let rows = themes.len().div_ceil(cols);
+        let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (tile_h + gap) - gap), Sense::hover());
+        let mut picked = None;
+        for (i, t) in themes.iter().enumerate() {
+            let (r, c) = (i / cols, i % cols);
+            let rect = Rect::from_min_size(area.min + vec2(c as f32 * (tile_w + gap), r as f32 * (tile_h + gap)), vec2(tile_w, tile_h));
+            let id = Id::unique(("theme-tile", &t.id));
+            let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let h = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.14);
+            let chosen = t.id == self.settings.theme;
+            let sel = ui.ctx().animate_bool_with_time(id.with("sel"), chosen, if self.reduced { 0.0 } else { 0.2 });
+            let rect = rect.translate(vec2(0.0, -2.0 * h));
+            let p = ui.painter();
+            let bg = color(t.colors.background);
+            let corner = CornerRadius::same(12);
+            p.rect_filled(rect, corner, bg);
+            // A tiny preview: a surface bar and the accent.
+            let inner = rect.shrink(12.0);
+            p.rect_filled(Rect::from_min_size(inner.min, vec2(inner.width() * 0.55, 8.0)), CornerRadius::same(4), color(t.colors.surface));
+            p.rect_filled(
+                Rect::from_min_size(inner.min + vec2(0.0, 14.0), vec2(inner.width() * 0.35, 8.0)),
+                CornerRadius::same(4),
+                color(t.colors.accent),
+            );
+            p.text(pos2(inner.left(), inner.bottom()), Align2::LEFT_BOTTOM, &t.name, semibold(13.0), color(t.colors.text));
+            let stroke = if sel > 0.0 {
+                Stroke::new(1.0 + 1.5 * sel, mix(pal.border, pal.accent, sel))
+            } else {
+                Stroke::new(1.0, mix(pal.border, pal.muted, 0.3 * h))
+            };
+            p.rect_stroke(rect, corner, stroke, StrokeKind::Outside);
+            if resp.clicked() && !chosen {
+                picked = Some(t.id.clone());
+            }
+        }
+        if let Some(id) = picked {
+            let ctx = ui.ctx().clone();
+            self.set_theme(id, &ctx, true);
+        }
+    }
+}

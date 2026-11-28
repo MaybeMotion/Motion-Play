@@ -1,0 +1,104 @@
+//! Automated UI checks for test copies only (MOTIONPLAY_TEST_OFFSCREEN=1).
+//!
+//! The test copy watches `<data folder>\test-commands.txt`. Each line is one
+//! command, run in order, one per frame:
+//!
+//! * `shot <file.png>`  – saves what egui drew (works even off-screen)
+//! * `page library` / `page settings`
+//! * `add` / `edit <n>` / `remove <n>` – open the dialogs (n = card position)
+//! * `select <n>`, `search <text>`, `sort name|played|added`, `theme <id>`
+//! * `close` – closes any dialog
+//! * `wait [seconds]` – lets animations finish (default 0.6 s)
+//!
+//! A normal copy never looks at any of this.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use eframe::egui;
+
+use crate::app::{PlayApp, Route};
+use crate::settings::Sort;
+
+#[derive(Default)]
+pub struct TestHook {
+    queue: Vec<String>,
+    /// A screenshot is on its way.
+    shooting: Arc<AtomicBool>,
+    last_check: f64,
+    /// `wait`: no commands before this time.
+    resume_at: f64,
+}
+
+fn commands_file() -> PathBuf {
+    crate::paths::data_dir().join("test-commands.txt")
+}
+
+impl PlayApp {
+    pub fn run_test_hook(&mut self, ctx: &egui::Context, now: f64) {
+        if !crate::test_offscreen() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if self.test.shooting.load(Ordering::SeqCst) || now < self.test.resume_at {
+            return; // wait for the screenshot (or a `wait`) before the next command
+        }
+        if now - self.test.last_check > 0.25 {
+            self.test.last_check = now;
+            if let Ok(text) = std::fs::read_to_string(commands_file()) {
+                let _ = std::fs::remove_file(commands_file());
+                self.test.queue.extend(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+            }
+        }
+        if self.test.queue.is_empty() {
+            return;
+        }
+        let cmd = self.test.queue.remove(0);
+        let (verb, arg) = cmd.split_once(' ').map_or((cmd.as_str(), ""), |(v, a)| (v, a.trim()));
+        let nth = |app: &PlayApp| arg.parse::<usize>().ok().and_then(|n| app.visible_games().get(n).map(|g| g.id));
+        match verb {
+            "shot" => {
+                let path = PathBuf::from(arg);
+                let busy = self.test.shooting.clone();
+                busy.store(true, Ordering::SeqCst);
+                ctx.request_screenshot(move |image| {
+                    let [w, h] = image.size;
+                    let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+                    if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                        let _ = buf.save(&path);
+                    }
+                    busy.store(false, Ordering::SeqCst);
+                });
+            }
+            "wait" => self.test.resume_at = now + arg.parse::<f64>().unwrap_or(0.6),
+            "page" => self.go(if arg == "settings" { Route::Settings } else { Route::Library }, now),
+            "add" => self.open_editor_new(None, now),
+            "edit" => {
+                if let Some(id) = nth(self) {
+                    self.open_editor_for(id, now);
+                }
+            }
+            "remove" => {
+                if let Some(id) = nth(self) {
+                    self.ask_remove(id, now);
+                }
+            }
+            "select" => self.selected = nth(self),
+            "search" => self.search = arg.to_string(),
+            "sort" => {
+                self.settings.sort = match arg {
+                    "played" => Sort::RecentlyPlayed,
+                    "added" => Sort::RecentlyAdded,
+                    _ => Sort::Name,
+                }
+            }
+            "theme" => self.set_theme(arg.to_string(), ctx, false),
+            "close" => {
+                self.editor = None;
+                self.overlay.confirm = None;
+            }
+            _ => {}
+        }
+    }
+}
