@@ -118,6 +118,10 @@ impl PlayApp {
             );
         });
 
+        // ---- background, controller, Discord
+        group_label(ui, &pal, "Background & controller");
+        self.background_card(ui);
+
         // ---- stores
         group_label(ui, &pal, "Stores");
         self.stores_card(ui);
@@ -304,6 +308,94 @@ impl PlayApp {
                     self.start_scan(now);
                 }
             });
+        });
+    }
+
+    /// Start with Windows, the tray, Big Picture and Discord.
+    fn background_card(&mut self, ui: &mut Ui) {
+        let pal = self.pal.clone();
+        let reduced = self.reduced;
+        let now = ui.input(|i| i.time);
+        card(ui, &pal, |ui| {
+            let mut on = crate::startup::is_enabled();
+            let desc = if on && crate::startup::points_elsewhere() {
+                "Windows starts a different copy of MotionPlay. Turn this off and on again to use this one."
+            } else {
+                "Starts quietly in the tray when you sign in, ready for quick launches from the tray menu."
+            };
+            row(ui, &pal, "Start with Windows", desc, |ui| {
+                if toggle(ui, &pal, &mut on, reduced).changed() {
+                    if let Err(e) = crate::startup::set_enabled(on) {
+                        self.toast(e, now);
+                    }
+                }
+            });
+            divider(ui, &pal);
+            row(
+                ui,
+                &pal,
+                "Keep running in the tray when closed",
+                "Closing the window tucks MotionPlay into the tray (recent games are a right-click away). Quit from the tray menu.",
+                |ui| {
+                    if toggle(ui, &pal, &mut self.settings.close_to_tray, reduced).changed() {
+                        self.settings_changed(false);
+                    }
+                },
+            );
+            divider(ui, &pal);
+            row(ui, &pal, "Open in Big Picture", "Start MotionPlay full screen, ready for a controller (great for a TV).", |ui| {
+                if toggle(ui, &pal, &mut self.settings.start_big_picture, reduced).changed() {
+                    self.settings_changed(false);
+                }
+            });
+            divider(ui, &pal);
+            row(
+                ui,
+                &pal,
+                "Controller shortcut",
+                "Press View + Menu together on a controller to open Big Picture (only while MotionPlay is in front, never during a game). F11 works too.",
+                |ui| {
+                    if toggle(ui, &pal, &mut self.settings.controller_shortcut, reduced).changed() {
+                        self.settings_changed(false);
+                    }
+                },
+            );
+        });
+
+        ui.add_space(12.0);
+        card(ui, &pal, |ui| {
+            row(
+                ui,
+                &pal,
+                "Show what you're playing on Discord",
+                "Friends see the game, its store and how long you've played. Needs a Discord application of your own (free): create one named MotionPlay and paste its Application ID below.",
+                |ui| {
+                    if toggle(ui, &pal, &mut self.settings.discord_presence, reduced).changed() {
+                        self.settings_changed(false);
+                        self.restart_discord();
+                    }
+                },
+            );
+            if self.settings.discord_presence {
+                divider(ui, &pal);
+                row(ui, &pal, "Discord Application ID", "From discord.com/developers/applications › your app › General Information.", |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(220.0, 36.0), Sense::hover());
+                    let mut id = self.settings.discord_app_id.clone();
+                    let r = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| super::text_field(ui, &pal, rect, Id::unique("discord-id"), &mut id, "e.g. 1234567890", None, reduced))
+                        .inner;
+                    if r.changed() {
+                        self.settings.discord_app_id = id.chars().filter(|c| c.is_ascii_digit()).collect();
+                        self.settings_changed(false);
+                    }
+                    if r.lost_focus() {
+                        self.restart_discord();
+                    }
+                    if widgets::button(ui, &pal, "Open portal", widgets::ButtonKind::Secondary).clicked() {
+                        let _ = crate::providers::open_link("https://discord.com/developers/applications");
+                    }
+                });
+            }
         });
     }
 

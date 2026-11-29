@@ -90,6 +90,29 @@ impl PlayApp {
                 }
             }
             "list" => self.settings.list_view = arg != "off",
+            "big" => {
+                if arg == "off" {
+                    self.close_big_picture(ctx, now);
+                } else {
+                    self.open_big_picture(ctx, now);
+                }
+            }
+            // `pad <left|right|up|down|a|b|y>`: a controller press in Big Picture.
+            "pad" => {
+                use crate::gamepad::Pad;
+                let p = match arg {
+                    "left" => Pad::Left,
+                    "right" => Pad::Right,
+                    "up" => Pad::Up,
+                    "down" => Pad::Down,
+                    "b" => Pad::Back,
+                    "y" => Pad::Favourite,
+                    _ => Pad::Confirm,
+                };
+                if p != Pad::Confirm {
+                    self.big_picture_input(ctx, &[p], now);
+                }
+            }
             "fav" => {
                 if let Some(id) = nth(self) {
                     self.toggle_favourite(id);

@@ -32,6 +32,12 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 raw-window-handle = "0.6"
 # ureq: small blocking HTTP client (Steam Web API; artwork in Stage 3), same as MotionHub.
 ureq = "2"
+# tray-icon: the system tray icon and menu (same crate and version as MotionHub and MotionEQ).
+tray-icon = "0.27"
+# gilrs: reads game controllers (Xbox, PlayStation, ...) for Big Picture mode.
+gilrs = "0.11"
+# discord-rich-presence: tells Discord what you're playing (optional, off by default).
+discord-rich-presence = "1"
 
 # windows: the same Microsoft bindings the suite uses (launching games, file
 # dialogs, exe icons, single instance, freeing memory while a game runs).
@@ -45,6 +51,10 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",

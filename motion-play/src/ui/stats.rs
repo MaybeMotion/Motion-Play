@@ -20,6 +20,10 @@ use crate::game::playtime_text;
 const DAYS: i64 = 14;
 
 /// Your time zone's offset from UTC, in seconds (so "today" means your today).
+pub fn local_offset() -> i64 {
+    local_offset_secs()
+}
+
 fn local_offset_secs() -> i64 {
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let mut tz = TIME_ZONE_INFORMATION::default();

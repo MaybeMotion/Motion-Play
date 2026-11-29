@@ -93,6 +93,8 @@ pub enum Glyph {
     Stack,
     /// Rows: list view.
     List,
+    /// A game controller: Big Picture.
+    Controller,
 }
 
 /// The mark drawn on a card for a game's store.
@@ -204,6 +206,26 @@ pub fn glyph(p: &Painter, g: Glyph, c: Pos2, s: f32, color: Color32) {
             p.rect_stroke(back, CornerRadius::same((2.0 * k) as u8), Stroke::new(w * 0.8, color.gamma_multiply(0.6)), StrokeKind::Middle);
             let front = Rect::from_center_size(at(-1.5, 1.5), vec2(10.0 * k, 10.0 * k));
             p.rect_stroke(front, CornerRadius::same((2.0 * k) as u8), st, StrokeKind::Middle);
+        }
+        Glyph::Controller => {
+            // A rounded pad body with two grips, a d-pad and two buttons.
+            let body = vec![
+                at(-7.5, -1.0),
+                at(-6.0, -4.0),
+                at(6.0, -4.0),
+                at(7.5, -1.0),
+                at(7.5, 3.5),
+                at(5.0, 5.0),
+                at(3.0, 2.5),
+                at(-3.0, 2.5),
+                at(-5.0, 5.0),
+                at(-7.5, 3.5),
+            ];
+            p.add(egui::Shape::closed_line(body, st));
+            p.line_segment([at(-5.0, -0.8), at(-2.4, -0.8)], Stroke::new(w * 0.9, color));
+            p.line_segment([at(-3.7, -2.1), at(-3.7, 0.5)], Stroke::new(w * 0.9, color));
+            p.circle_filled(at(3.0, -1.4), 0.9 * k, color);
+            p.circle_filled(at(4.8, 0.2), 0.9 * k, color);
         }
         Glyph::List => {
             for y in [-4.5, 0.0, 4.5] {

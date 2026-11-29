@@ -14,6 +14,7 @@ const HEADER_H: f32 = 34.0;
 enum Target {
     View(LibView),
     Stats,
+    BigPicture,
     Settings,
 }
 
@@ -108,6 +109,10 @@ impl PlayApp {
                         match target {
                             Target::View(v) => self.show_library(*v, now),
                             Target::Stats => self.go(Route::Stats, now),
+                            Target::BigPicture => {
+                                let ctx = ui.ctx().clone();
+                                self.open_big_picture(&ctx, now);
+                            }
                             Target::Settings => self.go(Route::Settings, now),
                         }
                     }
@@ -166,6 +171,7 @@ impl PlayApp {
         let mut entries: Vec<Entry> = vec![
             Entry::item("Library", Glyph::Grid, Target::View(LibView::All), Some(listed(&|_| true))),
             Entry::item("Stats", Glyph::Chart, Target::Stats, None),
+            Entry::item("Big Picture", Glyph::Controller, Target::BigPicture, None),
             Entry::item("Settings", Glyph::Gear, Target::Settings, None),
             Entry::Header("Collections"),
             Entry::item("Favourites", Glyph::Heart, Target::View(LibView::Favourites), Some(listed(&|g| g.favourite))),

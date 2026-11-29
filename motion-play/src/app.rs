@@ -119,6 +119,27 @@ pub struct PlayApp {
     pub collections: Vec<crate::db::Collection>,
     /// The game page's recent sessions: (game, sessions), loaded when the page opens.
     pub page_sessions: Option<(i64, Vec<crate::db::Session>)>,
+
+    /// The tray icon (None if Windows wouldn't make one: then closing quits).
+    pub tray: Option<crate::tray::Tray>,
+    /// Commands from a second launch or MotionLaunch.
+    pipe_rx: Option<Receiver<crate::commands::Command>>,
+    /// Commands from this launch's command line, run on the first frame.
+    pending: Vec<crate::commands::Command>,
+    /// Started in the background: hide after this many frames (eframe shows the window first).
+    hide_frames: u8,
+    /// Big Picture mode, while open.
+    pub big: Option<crate::bigpicture::BigPicture>,
+    /// Controller input (None if controllers can't be read on this PC).
+    pad_rx: Option<Receiver<crate::gamepad::Pad>>,
+    /// Discord Rich Presence, when switched on.
+    pub discord: Option<crate::discord::Discord>,
+}
+
+/// How this copy was started.
+pub struct Startup {
+    pub background: bool,
+    pub commands: Vec<crate::commands::Command>,
 }
 
 /// Look again for details or artwork that weren't found, after this long.
@@ -138,7 +159,7 @@ pub struct StoreStatus {
 const RESCAN_ON_FOCUS_SECS: f64 = 90.0;
 
 impl PlayApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         let ctx = cc.egui_ctx.clone();
         let mut hwnd = 0;
         if let Ok(handle) = cc.window_handle() {
@@ -146,6 +167,7 @@ impl PlayApp {
                 hwnd = h.hwnd.get();
             }
         }
+        crate::window::set_hwnd(hwnd);
         style::install_fonts(&ctx);
 
         let mut settings = Settings::load();
@@ -217,7 +239,21 @@ impl PlayApp {
             lib_view: LibView::All,
             collections: Vec::new(),
             page_sessions: None,
+            // Test copies never make a tray icon or listen on the pipe (they'd
+            // get in the way of your own MotionPlay).
+            tray: if crate::test_offscreen() { None } else { crate::tray::Tray::create(&ctx) },
+            pipe_rx: (!crate::test_offscreen()).then(|| crate::window::listen(&ctx)),
+            pending: startup.commands,
+            hide_frames: if startup.background { 2 } else { 0 },
+            big: None,
+            pad_rx: None,
+            discord: None,
         };
+        app.pad_rx = crate::gamepad::start(&ctx);
+        app.restart_discord();
+        if app.settings.start_big_picture && !startup.background {
+            app.pending.push(crate::commands::Command::BigPicture);
+        }
         app.collections = app.db.collections();
         app.fetcher.set_keys(app.keys());
         if let Some(problem) = db_problem {
@@ -824,14 +860,21 @@ impl PlayApp {
                     if let Some(g) = self.games.iter_mut().find(|g| g.id == game_id) {
                         g.last_played = Some(when);
                     }
+                    // Step aside while you play: into the tray (or minimised without one).
                     if self.settings.minimise_on_launch && !crate::test_offscreen() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        crate::window::trim_memory_soon(self.hwnd);
+                        if self.tray.is_some() {
+                            crate::window::hide();
+                        } else {
+                            crate::window::minimise();
+                        }
                     }
                 }
                 LaunchEvent::Playing { game_id, since } => {
                     self.starting.remove(&game_id);
                     self.running.insert(game_id, since);
+                    if let (Some(d), Some(g)) = (&self.discord, self.game(game_id)) {
+                        d.playing(&g.name, &crate::ui::game_page::store_label(&g.provider), since);
+                    }
                 }
                 LaunchEvent::Failed { game_id, why } => {
                     self.starting.remove(&game_id);
@@ -840,6 +883,9 @@ impl PlayApp {
                 LaunchEvent::Exited { game_id, session } => {
                     self.starting.remove(&game_id);
                     self.running.remove(&game_id);
+                    if let Some(d) = &self.discord {
+                        d.clear();
+                    }
                     if let Some((start, end)) = session {
                         if self.db.add_session(game_id, start, end) {
                             let name = self.game(game_id).map(|g| g.name.clone()).unwrap_or_default();
@@ -1096,6 +1142,139 @@ impl PlayApp {
         self.go(Route::Library, now);
     }
 
+    // ------------------------------------------------------------ tray, commands, controller, Discord
+
+    /// Starts (or stops) Discord Rich Presence to match Settings.
+    pub fn restart_discord(&mut self) {
+        let id = self.settings.discord_app_id.trim().to_string();
+        self.discord = (self.settings.discord_presence && !id.is_empty() && !crate::test_offscreen()).then(|| crate::discord::Discord::start(id));
+    }
+
+    /// Carries out a command from the command line, a second launch or MotionLaunch.
+    fn run_command(&mut self, cmd: crate::commands::Command, ctx: &egui::Context, now: f64) {
+        use crate::commands::Command;
+        match cmd {
+            Command::Show => crate::window::show(ctx),
+            Command::Launch(name) => match crate::commands::find_game(&self.games, &name).map(|g| g.id) {
+                Some(id) => self.play(id, now),
+                None => {
+                    crate::window::show(ctx);
+                    self.toast(format!("No game called “{name}” in your library."), now);
+                }
+            },
+            Command::OpenGame(name) => {
+                crate::window::show(ctx);
+                match crate::commands::find_game(&self.games, &name).map(|g| g.id) {
+                    Some(id) => self.open_game(id, now),
+                    None => self.toast(format!("No game called “{name}” in your library."), now),
+                }
+            }
+            Command::BigPicture => {
+                crate::window::show(ctx);
+                self.open_big_picture(ctx, now);
+            }
+        }
+    }
+
+    /// The tray, commands, closing to the tray and starting hidden.
+    fn tray_and_window(&mut self, ctx: &egui::Context, now: f64) {
+        // Started in the background: eframe shows the window once; hide it.
+        if self.hide_frames > 0 {
+            self.hide_frames -= 1;
+            if self.hide_frames == 0 {
+                crate::window::hide();
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        for cmd in std::mem::take(&mut self.pending) {
+            self.run_command(cmd, ctx, now);
+        }
+        let from_pipe: Vec<_> = self.pipe_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for cmd in from_pipe {
+            self.run_command(cmd, ctx, now);
+        }
+        if let Some(tray) = &self.tray {
+            let mut cmds = Vec::new();
+            while let Some(c) = tray.next_command() {
+                cmds.push(c);
+            }
+            for c in cmds {
+                match c {
+                    crate::tray::TrayCommand::Play(id) => self.play(id, now),
+                    crate::tray::TrayCommand::BigPicture => self.open_big_picture(ctx, now),
+                    crate::tray::TrayCommand::Settings => self.go(Route::Settings, now),
+                    crate::tray::TrayCommand::Show | crate::tray::TrayCommand::Quit => {}
+                }
+            }
+        }
+        // Recently played games in the tray menu, and what's playing in its tooltip.
+        let mut recent: Vec<&Game> = self.games.iter().filter(|g| !g.hidden && g.installed && g.last_played.is_some()).collect();
+        recent.sort_by_key(|g| std::cmp::Reverse(g.last_played));
+        let recent: Vec<(i64, String)> = recent.into_iter().take(crate::tray::RECENT).map(|g| (g.id, g.name.clone())).collect();
+        let playing = self.running.keys().next().and_then(|id| self.game(*id)).map(|g| g.name.clone());
+        if let Some(tray) = &mut self.tray {
+            tray.set_recent(recent);
+            tray.set_tooltip(&match playing {
+                Some(name) => format!("MotionPlay: playing {name}"),
+                None => "MotionPlay".to_string(),
+            });
+        }
+        // Closing the window keeps MotionPlay in the tray.
+        if ctx.input(|i| i.viewport().close_requested()) && self.settings.close_to_tray && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.big.is_some() {
+                self.big = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            crate::window::hide();
+        }
+    }
+
+    /// Controller input: Big Picture gets it all; elsewhere it works like the arrow keys.
+    fn controller(&mut self, ctx: &egui::Context, now: f64) {
+        use crate::gamepad::{Pad, LISTEN};
+        let in_front = ctx.input(|i| i.focused) && crate::window::is_visible();
+        LISTEN.store(in_front, std::sync::atomic::Ordering::Relaxed);
+        let pads: Vec<Pad> = self.pad_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        if self.big.is_some() {
+            self.big_picture_input(ctx, &pads, now);
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::F11)) && self.editor.is_none() {
+            self.open_big_picture(ctx, now);
+        }
+        for p in pads {
+            if p == Pad::BigPicture {
+                if self.settings.controller_shortcut {
+                    self.open_big_picture(ctx, now);
+                }
+                continue;
+            }
+            // Turn the rest into key presses, so the pages need nothing new.
+            let key = match p {
+                Pad::Up => Key::ArrowUp,
+                Pad::Down => Key::ArrowDown,
+                Pad::Left => Key::ArrowLeft,
+                Pad::Right => Key::ArrowRight,
+                Pad::Confirm => Key::Enter,
+                Pad::Back => Key::Escape,
+                Pad::Favourite => Key::F,
+                Pad::BigPicture => continue,
+            };
+            ctx.input_mut(|i| {
+                i.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+                i.keys_down.insert(key);
+            });
+            // Y favourites the selected game.
+            if p == Pad::Favourite {
+                if let Some(id) = self.selected {
+                    self.toggle_favourite(id);
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------ navigation
 
     pub fn go(&mut self, route: Route, now: f64) {
@@ -1110,7 +1289,7 @@ impl PlayApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, now: f64) {
-        if self.editor.is_some() || self.overlay.confirm.is_some() || self.overlay.name.is_some() {
+        if self.big.is_some() || self.editor.is_some() || self.overlay.confirm.is_some() || self.overlay.name.is_some() {
             return; // dialogs handle their own keys
         }
         // Back: Esc, Alt+Left or the mouse's back button, from a game page.
@@ -1162,6 +1341,8 @@ impl eframe::App for PlayApp {
         self.poll_scan(&ctx, now);
         self.poll_fetcher();
         self.handle_drops(&ctx, now);
+        self.tray_and_window(&ctx, now);
+        self.controller(&ctx, now);
         self.handle_keys(&ctx, now);
         if self.library_since.is_none() {
             self.library_since = Some(now);
@@ -1220,6 +1401,7 @@ impl eframe::App for PlayApp {
 
         self.draw_editor(&ctx, now);
         self.draw_overlays(&ctx, now);
+        self.draw_big_picture(&ctx, now);
         self.run_test_hook(&ctx, now);
     }
 }

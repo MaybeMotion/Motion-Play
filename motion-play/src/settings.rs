@@ -78,8 +78,18 @@ pub struct Settings {
     pub follow_suite: bool,
     pub cover_size: CoverSize,
     pub sort: Sort,
-    /// Minimise MotionPlay when a game starts, so it uses next to nothing while you play.
+    /// Minimise MotionPlay (to the tray) when a game starts, so it uses next to nothing while you play.
     pub minimise_on_launch: bool,
+    /// Closing the window keeps MotionPlay in the tray (quick launch, play time).
+    pub close_to_tray: bool,
+    /// Open in Big Picture (full screen, controller friendly) when MotionPlay starts.
+    pub start_big_picture: bool,
+    /// Pressing a controller's View and Menu buttons together opens Big Picture
+    /// (only while MotionPlay's window is in front, never during a game).
+    pub controller_shortcut: bool,
+    /// Show what you're playing on Discord (needs your own Discord application id).
+    pub discord_presence: bool,
+    pub discord_app_id: String,
     /// Your own Steam Web API key (shows games you own but haven't installed).
     /// Stored encrypted for your Windows account.
     #[serde(with = "crate::secrets::field")]
@@ -119,6 +129,11 @@ impl Default for Settings {
             cover_size: CoverSize::Medium,
             sort: Sort::Name,
             minimise_on_launch: true,
+            close_to_tray: true,
+            start_big_picture: false,
+            controller_shortcut: true,
+            discord_presence: false,
+            discord_app_id: String::new(),
             steam_api_key: String::new(),
             steam_id: String::new(),
             game_folders: Vec::new(),
